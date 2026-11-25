@@ -310,7 +310,7 @@ class SparseExpertFunction(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, dy: torch.Tensor) -> tuple:
-        """Finish both replica gradients before returning to FSDP AccumulateGrad."""
+        """Complete native gradients, then publish the single FSDP delivery."""
         runtime, key = ctx.runtime, ctx.key
         runtime.validate_backward(key)
         runtime.backward_layers.add(key.layer)
@@ -371,8 +371,9 @@ class SparseExpertFunction(torch.autograd.Function):
             runtime.release(key)
             runtime.complete(key)
             ctx.group_metadata = None
-            if accumulated:
-                executor.gradient_extension.notify_accumulated(executor.owner.hsdp_scheduler)
+            extension = getattr(executor, "gradient_extension", None)
+            if extension is not None:
+                extension.publish(None if accumulated else (home_gate_up, home_down))
                 home_gate_up = home_down = None
             runtime.prefetch_after_backward(key, dx.device)
             return dx, ds, home_gate_up, home_down, None, None

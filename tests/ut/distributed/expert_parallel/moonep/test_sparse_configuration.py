@@ -37,8 +37,11 @@ class TestSparseConfiguration(unittest.TestCase):
             model._moonep_executor = sparse.SparseMoonEPExecutor(
                 model, Mock(), ep_group=object(), ep_size=2, num_experts=4, top_k=2)
         if fsdp:
+            model.gate_up = torch.nn.Parameter(torch.ones(1))
+            model.down = torch.nn.Parameter(torch.ones(1))
+            parameters = [SimpleNamespace(sharded_param=value) for value in (model.gate_up, model.down)]
             model.hsdp_scheduler = SimpleNamespace(
-                modules=[model], cell=model, enable_param_grad_gate=Mock(),
+                modules=[model], cell=model, hsdp_state=SimpleNamespace(hsdp_params=parameters),
                 register_all_gather_extension=Mock(), register_pre_reduce_hook=Mock())
         return model
 
@@ -50,9 +53,8 @@ class TestSparseConfiguration(unittest.TestCase):
         self.assertIsInstance(configured, sparse.SparseMoonEPRuntime)
         self.assertIs(model._moonep_executor.runtime, configured)
         self.assertIs(model._moonep_runtime, configured)
-        model.hsdp_scheduler.enable_param_grad_gate.assert_called_once_with()
         model.hsdp_scheduler.register_all_gather_extension.assert_called_once()
-        model.hsdp_scheduler.register_pre_reduce_hook.assert_not_called()
+        model.hsdp_scheduler.register_pre_reduce_hook.assert_called_once()
         self.assertIn(0, configured.fsdp_layers)
         self.assertIsNone(configured.workspace)
         expert = model._moonep_executor
@@ -74,6 +76,52 @@ class TestSparseConfiguration(unittest.TestCase):
         configured.prepare.assert_called_once_with(key)
         with self.assertRaisesRegex(RuntimeError, "preparation hook"):
             configured.forward_key(expert, *inputs)
+
+    def test_fsdp_rejects_expert_parameter_alias(self) -> None:
+        """An external parameter name must not create a second gradient producer."""
+        model = self._model(fsdp=True)
+        model.weight = torch.nn.Parameter(torch.ones(1))
+        model.alias = model.weight
+        model.hsdp_scheduler.hsdp_state.hsdp_params = [SimpleNamespace(sharded_param=model.weight)]
+        with self.assertRaisesRegex(ValueError, "must not be shared"):
+            runtime.configure_moonep(model)
+        model.hsdp_scheduler.register_pre_reduce_hook.assert_not_called()
+
+    def test_fsdp_rejects_retained_second_forward(self) -> None:
+        """Sequential microsteps are supported; overlapping expert invocations are not."""
+        model = self._model(fsdp=True)
+        configured = runtime.configure_moonep(model)
+        expert = model._moonep_executor
+        old_key = configured.new_key(expert)
+        configured.executions[old_key] = (expert, None)
+        extension = model.hsdp_scheduler.register_all_gather_extension.call_args.args[0]
+        inputs = (torch.ones(2, 4), torch.zeros((2, 2), dtype=torch.int64), torch.ones(2, 2))
+        with self.assertRaisesRegex(RuntimeError, "backward before reusing"):
+            extension.fsdp_pre_forward(None, inputs, {})
+        self.assertFalse(configured.forward_inputs)
+
+    def test_fsdp_rejects_additional_parameter_producer(self) -> None:
+        """Other parameter gradients require a separate FSDP unit and trigger boundary."""
+        model = self._model(fsdp=True)
+        model.extra = torch.nn.Parameter(torch.ones(1))
+        model.hsdp_scheduler.hsdp_state.hsdp_params.append(SimpleNamespace(sharded_param=model.extra))
+        with self.assertRaisesRegex(ValueError, "exactly the two expert weight"):
+            runtime.configure_moonep(model)
+        model.hsdp_scheduler.register_pre_reduce_hook.assert_not_called()
+
+    def test_finish_step_rejects_unconsumed_delivery(self) -> None:
+        """A retained delivery must not be retired as a successfully completed step."""
+        configured = runtime.configure_moonep(self._model())
+        configured.executors[0].gradient_extension = SimpleNamespace(pending=[object()])
+        with patch.object(configured, "_retire_backward_scratch") as retire:
+            with self.assertRaisesRegex(RuntimeError, "have not been delivered"):
+                configured.finish_step()
+            self.assertEqual(configured.version, 0)
+            retire.assert_not_called()
+            configured.executors[0].gradient_extension.pending.clear()
+            configured.finish_step()
+            self.assertEqual(configured.version, 1)
+            retire.assert_called_once()
 
 
     def test_qwen_passes_compact_thresholds_to_the_selected_executor(self) -> None:

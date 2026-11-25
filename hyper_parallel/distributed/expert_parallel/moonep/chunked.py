@@ -420,7 +420,6 @@ class _ChunkFunction(torch.autograd.Function):
         buffers.direct_receive = [view_rows(full_dy, chunk) if chunk.receive_order is None else None
                                   for chunk in chunks]
         current_weights, home_gradients = [], []
-        accumulate_home_grads = False
 
         def weights() -> tuple:
             """Use the original version's rematerialized weights until the final dX."""
@@ -430,11 +429,10 @@ class _ChunkFunction(torch.autograd.Function):
 
         def launch() -> None:
             """Publish complete gradients through the existing FSDP extension."""
-            nonlocal accumulate_home_grads
             with torch.profiler.record_function('moonep_chunked::weight_gradients'):
                 streams.protect(chunks.canonical_order)
                 values = full_x, full_a, full_dy, full_du
-                gradients, accumulate_home_grads = submit_expert_weight_gradients(
+                gradients = submit_expert_weight_gradients(
                     executor, runtime, plan, values, scheduler, chunks.canonical_order)
                 home_gradients.extend(gradients)
 
@@ -488,11 +486,9 @@ class _ChunkFunction(torch.autograd.Function):
         if ctx.need_scores:
             streams.protect(chunks.source_order)
             score_gradient = buffers.score_gradient.reshape(-1).index_select(0, chunks.source_order).view_as(scores)
-        if not accumulate_home_grads and tuple(value.shape for value in home_gradients) != ctx.home_shapes:
+        if home_gradients[0] is not None and tuple(value.shape for value in home_gradients) != ctx.home_shapes:
             raise RuntimeError('chunked owner gradients differ from the real home parameter shapes')
         runtime.complete(key)
-        if accumulate_home_grads:
-            executor.gradient_extension.notify_accumulated(scheduler)
         runtime.prefetch_after_backward(key, buffers.output.device)
         ctx.plan = None
         return (buffers.output.to(grad_output.dtype), score_gradient, *home_gradients,

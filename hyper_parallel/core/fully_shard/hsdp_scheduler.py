@@ -17,7 +17,6 @@ from contextlib import nullcontext
 import functools
 import inspect
 import os
-import weakref
 from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Protocol, Tuple, TypeVar, Union
 
 import torch
@@ -180,12 +179,6 @@ class HSDPSchedulerV2:
         self.forward_prefetch_cells = []
         self.backward_prefetch_cells = []
         self._backup_forward_fetch = None
-        # 自定义反向可能先返回输入梯度；输入边就绪不代表参数梯度已累积。
-        self._param_grad_gate = False
-        self._param_grad_expected = set()
-        self._param_grad_ready = set()
-        self._param_grad_handles = {}
-        self._param_grad_input_done = False
         self._pre_reduce_hook: Optional[Callable[[Any], None]] = None
         self.early_release_rs_input = os.environ.get("HP_FSDP_EARLY_RS_INPUT", "1") == "1"
         # Flag to identify root module.
@@ -342,8 +335,6 @@ class HSDPSchedulerV2:
         with profiler_record(f"pre_forward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=forward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
-        if self._param_grad_gate and not self.scheduler_ctx.root_bp_state:
-            self._arm_param_grad_gate()
         for prefetch_cell in self.forward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
             with profiler_record(f"pre_forward prefetch:"
@@ -559,7 +550,7 @@ class HSDPSchedulerV2:
         """Register completion of asynchronous gradients before native reduction.
 
         Args:
-            hook: Callback run after parameter accumulation, on FSDP's
+            hook: Callback that guarantees complete gradients on FSDP's
                 reduction stream. The root backward joins it before applying grads.
                 Register before the first forward so the entire root shares this stream.
         """
@@ -570,7 +561,6 @@ class HSDPSchedulerV2:
         if self._pre_reduce_hook is not None:
             raise ValueError("同一 FSDP 单元不能注册多个归约前 hook")
         self._pre_reduce_hook = hook
-        self.enable_param_grad_gate()
 
     def _disable_forward_prefetch_for_recompute(self) -> None:
         """Temporarily disable forward prefetch during activation recompute."""
@@ -584,55 +574,6 @@ class HSDPSchedulerV2:
         self.forward_prefetch_cells = self._backup_forward_fetch
         self._backup_forward_fetch = None
 
-
-    def _has_user_post_accumulate_hooks(self) -> bool:
-        """检查完整参数是否还有用户累积后钩子；例如后注册的裁剪应先于 FSDP 消费。
-
-        门控钩子可能排在用户钩子之前；存在后者时把本单元归约推迟至 root 收尾。
-        """
-        for parameter in self.hsdp_state.hsdp_params:
-            tensor = parameter.unsharded_param
-            hooks = tensor._post_accumulate_grad_hooks or {}
-            gate = self._param_grad_handles.get(id(tensor))
-            if hooks and (gate is None or len(hooks) != 1 or gate.id not in hooks):
-                return True
-        return False
-
-    def enable_param_grad_gate(self) -> None:
-        """为独立参数单元开启输入边与AccumulateGrad双条件门控。
-
-        Example:
-            自定义反向先交付输入梯度时，延迟归约直到本单元的参数梯度都已累积。
-        """
-        self._param_grad_gate = True
-
-    def _arm_param_grad_gate(self) -> None:
-        """为一次原始前向登记实际受管参数；每个参数需就绪一次。"""
-        parameters = [param.unsharded_param for param in self.hsdp_state.hsdp_params
-                      if param.unsharded_param.requires_grad]
-        self._param_grad_expected = {id(param) for param in parameters}
-        self._param_grad_ready = set()
-        self._param_grad_input_done = False
-        owner_ref = weakref.ref(self)
-
-        def notify(parameter: torch.Tensor) -> None:
-            """Avoid retaining the module tree through AccumulateGrad's C++ hook storage."""
-            owner = owner_ref()
-            if owner is not None:
-                owner._on_param_grad_ready(parameter)
-
-        for param in parameters:
-            identity = id(param)
-            if identity not in self._param_grad_handles:
-                self._param_grad_handles[identity] = param.register_post_accumulate_grad_hook(
-                    notify,
-                )
-
-    def _on_param_grad_ready(self, param) -> None:
-        """在真实参数累积之后重试被挂起的post-backward；例如第二矩阵触发RS。"""
-        self._param_grad_ready.add(id(param))
-        if self._param_grad_input_done:
-            self._backward_hook()
 
     def _register_post_backward_hook(self, args, kwargs):
         """Wrap forward args/kwargs through PostBackwardFunction to register backward hook."""
@@ -704,10 +645,6 @@ class HSDPSchedulerV2:
             root_scheduler = self.scheduler_ctx.root_module.hsdp_scheduler
             Variable._execution_engine.queue_callback(root_scheduler._root_backward_hook)
         self.scheduler_ctx.root_bp_state = True
-        if self._param_grad_gate:
-            # 两个保留的前向可分别反向；本次不能沿用上次的参数就绪标志。
-            self._param_grad_ready = set()
-            self._param_grad_input_done = False
         self._hsdp_backward_pre_hook(self.cell, None)
         return grad
 
@@ -717,10 +654,7 @@ class HSDPSchedulerV2:
         logger.debug("hook=root_backward_hook enter module=%s", self.hsdp_state)
         for hsdp_scheduler in self.scheduler_ctx.all_hsdp_schedulers:
             # let modules which are not triggered backward_hook launch backward communication.
-            if getattr(hsdp_scheduler, "_param_grad_gate", False) is True:
-                hsdp_scheduler._backward_hook(force=True)
-            else:
-                hsdp_scheduler._backward_hook()
+            hsdp_scheduler._backward_hook()
         # Keep reductions in flight while unused prefetches finish.
         self._finalize_unused_prefetches()
         self.scheduler_ctx.root_bp_state = False
@@ -871,17 +805,10 @@ class HSDPSchedulerV2:
             hsdp_state._sync_current_stream_if_needed(need_synchronize)
 
     @_dynamo_disable
-    def _backward_hook(self, force: bool = False):
-        """Execute backward hook."""
+    def _backward_hook(self):
+        """Run the optional gradient delivery hook before native FSDP consumption."""
         if self.scheduler_state == FSDPSchedulerState.BACKWARD:
             return
-        if self._param_grad_gate and not force:
-            self._param_grad_input_done = True
-            if not self._param_grad_expected.issubset(self._param_grad_ready):
-                return
-            # 本门控可能先于用户 post_accumulate 钩子执行；root force 才能安全消费 .grad。
-            if self._has_user_post_accumulate_hooks():
-                return
         self._hsdp_backward_hook(self.cell, None, None)
 
     @staticmethod

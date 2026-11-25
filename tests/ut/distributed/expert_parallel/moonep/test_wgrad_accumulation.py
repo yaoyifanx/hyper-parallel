@@ -17,7 +17,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPGradientExtension
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPGradientExtension, _GradientDelivery
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_utils import FSDPSchedulerState
 from hyper_parallel.distributed.expert_parallel.moonep.fused.weights import TransferDomain
@@ -57,14 +57,15 @@ class TestFSDPAccumulationOwnership(unittest.TestCase):
     def test_repeated_peer_contributions_preserve_fp32_sum(self):
         """Never merge a remote pair in BF16 before updating the owner g."""
         targets = [torch.full((2, 3, 4), 1024.0), torch.full((2, 5, 3), 1024.0)]
-        parameters = [SimpleNamespace(unsharded_accumulated_grad_data=value) for value in targets]
+        parameters = [SimpleNamespace(unsharded_accumulated_grad_data=value,
+                                     unsharded_param=torch.nn.Parameter(torch.empty_like(value))) for value in targets]
         packet = SimpleNamespace(receive_buffer=torch.empty(0),
                                  plan=SimpleNamespace(send_slots=(1, 1), send_ids=torch.tensor([1, 1])))
         remote = (torch.full((2, 3, 4), 0.00390625, dtype=torch.bfloat16),
                   torch.full((2, 3, 5), 0.00390625, dtype=torch.bfloat16))
         runtime = SimpleNamespace(wait_gradient_return=lambda _: remote, statistics={"gradient_waits": 0})
         extension = MoonEPGradientExtension(SimpleNamespace(), runtime)
-        extension.pending = [packet]
+        extension.pending = [_GradientDelivery(None, packet, None)]
         with patch.object(extension, "_layouts", return_value=((parameters[0], False), (parameters[1], True))), \
                 patch.object(extension, "uses_accumulated_grad", return_value=True):
             extension.complete(SimpleNamespace())
@@ -73,17 +74,21 @@ class TestFSDPAccumulationOwnership(unittest.TestCase):
             torch.testing.assert_close(target[1], torch.full_like(target[1], 1024.0078125), rtol=0, atol=0)
         self.assertEqual(extension.pending, [])
 
-    def test_notify_none_autograd_gradients(self):
-        """Explicit readiness replaces hooks when custom backward returns None."""
+    def test_publish_none_autograd_gradients(self):
+        """Publishing a g delivery neither installs hooks nor fabricates .grad."""
         tensors = (torch.nn.Parameter(torch.ones(2)), torch.nn.Parameter(torch.ones(3)))
-        parameters = [SimpleNamespace(unsharded_param=value) for value in tensors]
-        scheduler = SimpleNamespace(hsdp_state=object(), _on_param_grad_ready=Mock())
-        extension = MoonEPGradientExtension(SimpleNamespace(), SimpleNamespace())
-        with patch.object(extension, "_layouts", return_value=((parameters[0], False), (parameters[1], False))):
-            extension.notify_accumulated(scheduler)
-        self.assertEqual(scheduler._on_param_grad_ready.call_count, 2)
+        parameters = [SimpleNamespace(unsharded_param=value,
+                                      unsharded_accumulated_grad_data=torch.zeros_like(value)) for value in tensors]
+        state = object()
+        executor = SimpleNamespace(owner=SimpleNamespace(hsdp_scheduler=SimpleNamespace(hsdp_state=state)))
+        extension = MoonEPGradientExtension(executor, SimpleNamespace())
+        with patch.object(extension, "_layouts", return_value=tuple((p, False) for p in parameters)):
+            extension.publish(None)
+            self.assertEqual(len(extension.pending), 1)
+            self.assertIsNone(extension.pending[0].home)
+            extension.complete(state)
+        self.assertFalse(extension.pending)
         self.assertTrue(all(value.grad is None for value in tensors))
-
 
     def test_veomni_marker_honors_accumulation_switch(self):
         """Automatic integration activates only with the actual model installation marker."""

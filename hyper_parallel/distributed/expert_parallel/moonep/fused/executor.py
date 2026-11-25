@@ -102,8 +102,7 @@ class SparseMoonEPRuntime(MoonEPLifecycle):
                 self.weight_slots = max(self.weight_slots, 1 + max(
                     len(getattr(scheduler, "forward_prefetch_cells", ())),
                     len(getattr(scheduler, "backward_prefetch_cells", ()))))
-                register_fsdp_extensions(executor, self)
-                executor.gradient_extension = MoonEPGradientExtension(executor, self)
+            executor.gradient_extension = register_fsdp_extensions(executor, self, MoonEPGradientExtension)
 
     @staticmethod
     def _validate_root_topology(root: Any, group_size: int, configuration: tuple) -> None:
@@ -544,6 +543,8 @@ class SparseMoonEPRuntime(MoonEPLifecycle):
                 or self.trace or self.executions or self.weight_leases or self.forward_inputs
                 or self.backward_layers or self.pending_weight_preparations):
             raise RuntimeError("sparse MoonEP step still owns live or failed execution state")
+        if any(executor.gradient_extension and executor.gradient_extension.pending for executor in self.executors):
+            raise RuntimeError("sparse MoonEP gradients have not been delivered before FSDP reduction")
         self._retire_backward_scratch()
         self.version += 1
 

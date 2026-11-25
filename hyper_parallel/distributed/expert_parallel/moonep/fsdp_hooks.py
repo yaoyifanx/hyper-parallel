@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -40,6 +41,9 @@ class MoonEPAllGatherExtension:
         if len(values) != 3 or self.executor.layer in self.runtime.forward_inputs:
             raise RuntimeError("MoonEP requires one pending (hidden, ids, scores) invocation per expert module")
         key = bind_execution(self.executor, lambda: self.runtime.new_key(self.executor))
+        if torch.is_grad_enabled() and any(
+                retained.layer == key.layer and retained != key for retained in self.runtime.executions):
+            raise RuntimeError("FSDP MoonEP requires backward before reusing the same expert module")
         self.runtime.forward_inputs[self.executor.layer] = key, values
 
     def fsdp_pre_all_gather(self, _state: Any) -> None:
@@ -76,29 +80,48 @@ def register_fsdp_extensions(executor: Any, runtime: Any, gradient_type: type | 
         gradient_type: Optional adapter for contributions that arrive after custom backward returns.
 
     Returns:
-        The gradient adapter, or None when no deferred contribution needs merging.
+        The gradient adapter, or None for standalone execution without FSDP.
     """
     scheduler = getattr(executor.owner, "hsdp_scheduler", None)
     if scheduler is None:
         return None
     if len(scheduler.modules) != 1 or scheduler.cell is not executor.owner:
         raise ValueError("MoonEP experts must form an independent FSDP unit")
-    scheduler.enable_param_grad_gate()
+    parameters = [parameter.sharded_param for parameter in scheduler.hsdp_state.hsdp_params]
+    if len(parameters) != 2:
+        raise ValueError("FSDP MoonEP units must own exactly the two expert weight parameters")
+    if any(getattr(parameter, "_post_accumulate_grad_hooks", None) for parameter in parameters):
+        raise ValueError("FSDP MoonEP does not support parameter post-accumulate hooks")
+    if any(getattr(parameter, "_backward_hooks", None) for parameter in parameters):
+        raise ValueError("FSDP MoonEP does not support parameter gradient hooks")
+    if (getattr(executor, "gradient_accumulation_fusion", None) is True
+            and any(parameter.requires_grad for parameter in parameters)
+            and not all(parameter.requires_grad for parameter in parameters)):
+        raise ValueError("Explicit fused MoonEP accumulation requires both expert weights to be trainable")
     scheduler.register_all_gather_extension(MoonEPAllGatherExtension(executor, runtime))
     runtime.fsdp_layers.add(executor.layer)
     if gradient_type is None:
-        return None
+        gradient_type = MoonEPGradientExtension
     gradient = gradient_type(executor, runtime)
     scheduler.register_pre_reduce_hook(gradient.complete)
     return gradient
 
 
-class MoonEPGradientExtension:
-    """Merge replica gradients before FSDP reduces the real owner buffers.
+@dataclass(frozen=True)
+class _GradientDelivery:
+    """Own one backward's home contribution, remote exchange and producer fence."""
 
-    Ordinary gradients pass through autograd. With accumulation fusion, home
-    products write FP32 g directly and notify the parameter gate explicitly.
-    Both paths join pending replica readers before the native reduction.
+    home: tuple[torch.Tensor, torch.Tensor] | None
+    remote: Any
+    ready: Any
+
+
+class MoonEPGradientExtension:
+    """Deliver complete expert gradients before the existing FSDP reduction.
+
+    A None home contribution denotes writes already submitted into real FP32 g.
+    Ordinary home gradients remain private until this hook installs .grad.
+    Expert weight inputs return None to autograd in both FSDP modes.
     """
 
     def __init__(self, executor: Any, runtime: Any) -> None:
@@ -107,6 +130,14 @@ class MoonEPGradientExtension:
         self.runtime = runtime
         self.pending = []
         self._parameter_layout = None
+
+    def _check_parameters(self, state: Any) -> None:
+        """Reject user accumulation hooks whose autograd callback would be bypassed."""
+        for parameter, _ in self._layouts(state):
+            if getattr(parameter.unsharded_param, "_post_accumulate_grad_hooks", None):
+                raise ValueError("FSDP MoonEP owns weight gradients; user post-accumulate hooks are unsupported")
+            if getattr(parameter.unsharded_param, "_backward_hooks", None):
+                raise ValueError("FSDP MoonEP owns weight gradients; user gradient hooks are unsupported")
 
     @staticmethod
     def _local(value: torch.Tensor) -> torch.Tensor:
@@ -162,6 +193,8 @@ class MoonEPGradientExtension:
         """Borrow real FSDP FP32 accumulators without resetting earlier microsteps."""
         buffers = []
         for parameter, _ in self._layouts(state):
+            if parameter.unsharded_param.grad is not None:
+                raise RuntimeError("MoonEP fused gradients require exclusive ownership of the expert parameter")
             if parameter.reduce_comm_dtype() != torch.float32:
                 raise ValueError("MoonEP fused wgrad requires FP32 FSDP reduction")
             local = self._local(parameter.unsharded_param)
@@ -173,19 +206,29 @@ class MoonEPGradientExtension:
             buffers.append(target)
         return tuple(buffers)
 
-    def notify_accumulated(self, scheduler: Any) -> None:
-        """Notify the FSDP readiness gate after side-effect writes are enqueued.
+    def publish(self, home: tuple[torch.Tensor, torch.Tensor] | None, remote: Any = None) -> None:
+        """Publish private dW or completed g writes before custom backward returns.
 
-        Returning None to autograd must neither allocate dummy zero gradients nor
-        leave the parameter gate waiting for AccumulateGrad hooks that cannot run.
+        Args:
+            home: Complete local home dW, or None for direct FP32 accumulation.
+            remote: Optional pending replica return owned by this invocation.
         """
-        for parameter, _ in self._layouts(scheduler.hsdp_state):
-            scheduler._on_param_grad_ready(parameter.unsharded_param)  # pylint: disable=protected-access
+        if self.pending:
+            raise RuntimeError("MoonEP must consume the previous gradient delivery before another backward")
+        state = self.executor.owner.hsdp_scheduler.hsdp_state
+        self._check_parameters(state)
+        device = self._local(self._layouts(state)[0][0].unsharded_param).device
+        ready = None
+        if device.type != "cpu":
+            backend = torch.get_device_module(device)
+            ready = backend.Event()
+            ready.record(backend.current_stream(device))
+        self.pending.append(_GradientDelivery(home, remote, ready))
 
     @torch.no_grad()
     def start(self, gate_up: torch.Tensor, down: torch.Tensor,
-              plan: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        """Submit replica dW and return the local home contribution to autograd.
+              plan: Any) -> tuple[None, None]:
+        """Submit replica dW and retain home dW for the pre-reduce hook.
 
         Args:
             gate_up: Complete local gate/up dW in GMM layout.
@@ -193,13 +236,34 @@ class MoonEPGradientExtension:
             plan: Frozen forward placement and replica communication metadata.
 
         Returns:
-            The two home contributions in GMM layout, ready for accumulation.
+            None for both expert weight inputs; this extension owns delivery.
         """
         home_gate_up, home_down, packet = self.runtime.start_gradient_return(self.executor, gate_up, down, plan)
         if packet is not None:
-            self.pending.append(packet)
             self.runtime.statistics["gradient_exchanges"] += 1
-        return home_gate_up, home_down
+        self.publish((home_gate_up, home_down), packet)
+        return None, None
+
+    def _install_home(self, layouts: tuple, home: tuple) -> None:
+        """Preserve ordinary parameter dtype and BF16 accumulation boundaries."""
+        for (parameter, transposed), contribution in zip(layouts, home):
+            value = parameter.unsharded_param
+            if not value.requires_grad:
+                continue
+            if contribution.device.type != "cpu":
+                backend = torch.get_device_module(contribution.device)
+                contribution.record_stream(backend.current_stream(contribution.device))
+            if transposed:
+                contribution = contribution.transpose(1, 2).contiguous()
+            if contribution.shape != self._local(value).shape or contribution.dtype != value.dtype:
+                raise ValueError("MoonEP home gradient must match the physical parameter shape and dtype")
+            if value.grad is None:
+                if isinstance(value, DTensor):
+                    contribution = DTensor.from_local(
+                        contribution, value.device_mesh, value.placements, shape=value.shape)
+                value.grad = contribution
+            else:
+                self._local(value.grad).add_(contribution)
 
     @torch.no_grad()
     def complete(self, state: Any) -> None:
@@ -210,14 +274,31 @@ class MoonEPGradientExtension:
         """
         if not self.pending:
             return
+        self._check_parameters(state)
         layouts = self._layouts(state)
-        accumulated = self.uses_accumulated_grad(state)
-        for packet in self.pending:
+        for delivery in self.pending:
+            if delivery.ready is not None:
+                device = self._local(layouts[0][0].unsharded_param).device
+                torch.get_device_module(device).current_stream(device).wait_event(delivery.ready)
+            accumulated = delivery.home is None
+            if accumulated:
+                if any(parameter.unsharded_param.grad is not None for parameter, _ in layouts):
+                    raise RuntimeError("MoonEP g must not also receive an autograd parameter gradient")
+                if any(parameter.unsharded_param.requires_grad
+                       and parameter.unsharded_accumulated_grad_data is None for parameter, _ in layouts):
+                    raise RuntimeError("MoonEP must publish actual accumulated gradient storage")
+            else:
+                self._install_home(layouts, delivery.home)
+            packet = delivery.remote
+            if packet is None:
+                continue
             remote_gate_up, remote_down = self.runtime.wait_gradient_return(packet)
             if packet.receive_buffer.device.type != "cpu":
                 stream = torch.get_device_module(packet.receive_buffer.device).current_stream()
                 packet.plan.send_ids.record_stream(stream)
             for (parameter, transposed), contribution in zip(layouts, (remote_gate_up, remote_down)):
+                if not parameter.unsharded_param.requires_grad:
+                    continue
                 if accumulated:
                     target = parameter.unsharded_accumulated_grad_data
                     if target is None:

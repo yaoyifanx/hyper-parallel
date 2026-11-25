@@ -181,7 +181,6 @@ def _new_state(hsdp_params=None, replicate_params=None, *, comm_fusion=False, of
 def _new_root_scheduler(state):
     """Create a root scheduler double that finalizes one state."""
     scheduler = object.__new__(HSDPSchedulerV2)
-    scheduler._param_grad_gate = False
     scheduler.hsdp_state = state
     scheduler.scheduler_ctx = state.scheduler_ctx
     scheduler.scheduler_ctx.last_state = state

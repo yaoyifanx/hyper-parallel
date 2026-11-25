@@ -45,14 +45,9 @@ def _make_scheduler_stub() -> HSDPSchedulerV2:
     """Create a minimal HSDPSchedulerV2 stub that can call _register_post_backward_hook."""
     scheduler = object.__new__(HSDPSchedulerV2)
     scheduler.scheduler_ctx = HSDPSchedulerContext()
-    scheduler._param_grad_gate = False
     scheduler._pre_reduce_hook = None
     scheduler.early_release_rs_input = False
     scheduler.device = torch.device("cpu")
-    scheduler._param_grad_expected = set()
-    scheduler._param_grad_ready = set()
-    scheduler._param_grad_handles = {}
-    scheduler._param_grad_input_done = False
     return scheduler
 
 
@@ -731,16 +726,15 @@ class TestRootBackwardCallback(unittest.TestCase):
         scheduler._finalize_per_param_reductions.assert_called_once_with(child.hsdp_state)
         scheduler.launch_tp_replicate_reduce_and_apply.assert_called_once_with()
 
-    def test_root_backward_forces_only_opted_in_param_grad_gate(self) -> None:
-        """仅开启门控的单元需要强制收尾；例如含未使用参数的专家单元不能一直等待。"""
+    def test_root_backward_uses_the_same_fallback_for_every_unit(self) -> None:
+        """Every unit uses the ordinary fallback without parameter readiness state."""
         scheduler = _make_prefetch_scheduler()
         child = _make_prefetch_scheduler(scheduler_ctx=scheduler.scheduler_ctx)
-        child._param_grad_gate = True
 
         scheduler._root_backward_hook()
 
         scheduler._backward_hook.assert_called_once_with()
-        child._backward_hook.assert_called_once_with(force=True)
+        child._backward_hook.assert_called_once_with()
 
 
 class TestRecomputeForwardPrefetchGuard(unittest.TestCase):

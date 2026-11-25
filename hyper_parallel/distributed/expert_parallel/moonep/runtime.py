@@ -672,7 +672,7 @@ def _weight_gradient_rows(value: torch.Tensor, order: torch.Tensor | None,
 
 def submit_expert_weight_gradients(executor: MoonEPExecutor, runtime: Any, plan: ExecutionPlan,
                              values: tuple[torch.Tensor, ...], scheduler: Any, order: torch.Tensor | None = None
-                             ) -> tuple[tuple[torch.Tensor | None, torch.Tensor | None], bool]:
+                             ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Use FSDP's FP32 home accumulators while retaining BF16 replica payloads.
 
     Canonical rows preserve each complete expert reduction across chunks. The
@@ -699,10 +699,10 @@ def submit_expert_weight_gradients(executor: MoonEPExecutor, runtime: Any, plan:
         stream = runtime.gradient_stream(executor, x.device) if plan.any_migration else None
         packet = launch_replica_gradients(gate_up, down, plan, executor.gradient_group, stream)
         if packet is not None:
-            extension.pending.append(packet)
             runtime.statistics["gradient_exchanges"] += 1
+        extension.publish(None, packet)
         runtime.statistics["home_wgrad_add_calls"] += 2
-        return (None, None), True
+        return None, None
     down = grouped_weight_grad(_weight_gradient_rows(intermediate, order),
                                _weight_gradient_rows(derivative, order), plan.boundaries)
     gate_up = grouped_weight_grad(_weight_gradient_rows(x, order), _weight_gradient_rows(du, order), plan.boundaries)
@@ -710,7 +710,7 @@ def submit_expert_weight_gradients(executor: MoonEPExecutor, runtime: Any, plan:
         result = return_home_gradients(gate_up, down, plan, executor.gradient_group)
     else:
         result = executor.gradient_extension.start(gate_up, down, plan)
-    return result, False
+    return result
 
 
 class _DedupMoEFunction(torch.autograd.Function):
@@ -810,7 +810,7 @@ class _DedupMoEFunction(torch.autograd.Function):
             returned = packed
         del packed, expert_dx, score_gradient
         with torch.profiler.record_function("moonep::weight_gradients"):
-            (hg, hd), accumulate_home_grads = submit_expert_weight_gradients(
+            hg, hd = submit_expert_weight_gradients(
                 executor, runtime, plan, (x, intermediate, derivative, du), scheduler)
         runtime.release(key)
         if ready is not None:
@@ -821,8 +821,6 @@ class _DedupMoEFunction(torch.autograd.Function):
         if hg is not None and (hg.shape, hd.shape) != ctx.shapes:
             raise RuntimeError('dedup home gradients differ from their real owner parameters')
         runtime.complete(key)
-        if accumulate_home_grads:
-            executor.gradient_extension.notify_accumulated(scheduler)
         runtime.prefetch_after_backward(key, hidden_gradient.device)
         return hidden_gradient.reshape(ctx.input_shape), scores_gradient, hg, hd, None, None
 
@@ -947,7 +945,7 @@ class _MoEFunction(torch.autograd.Function):
                             if executor.ranks > 1 else packed)
         del expert_dx, received, packed
         with torch.profiler.record_function("moonep::weight_gradients"):
-            (hg, hd), accumulate_home_grads = submit_expert_weight_gradients(
+            hg, hd = submit_expert_weight_gradients(
                 executor, runtime, plan, (x, intermediate, derivative, du), scheduler)
         runtime.release(key)
         if ready is not None:
@@ -955,11 +953,9 @@ class _MoEFunction(torch.autograd.Function):
             torch.npu.current_stream(returned.device).wait_event(ready)
         dx = returned.new_zeros(ctx.input_shape).reshape(-1, returned.shape[-1])
         dx.index_add_(0, source_rows, returned)
-        if not accumulate_home_grads and (hg.shape, hd.shape) != ctx.shapes:
+        if hg is not None and (hg.shape, hd.shape) != ctx.shapes:
             raise RuntimeError("MoonEP完整归属梯度与真实参数输入形状不一致")
         runtime.complete(key)
-        if accumulate_home_grads:
-            executor.gradient_extension.notify_accumulated(scheduler)
         runtime.prefetch_after_backward(key, dx.device)
         return dx.reshape(ctx.input_shape), hg, hd, None, None, None
 
@@ -1248,6 +1244,14 @@ def configure_moonep(model: torch.nn.Module, *,
     """
     executors = [module._moonep_executor for module in model.modules()  # pylint: disable=protected-access
                  if isinstance(getattr(module, "_moonep_executor", None), (MoonEPExecutor, SparseMoonEPExecutor))]
+    # FSDP expert weights have one declared producer; structural aliases would
+    # bypass the delivery protocol even when the expert module itself is unique.
+    parameter_owners = Counter(id(parameter) for _, parameter in model.named_parameters(remove_duplicate=False))
+    for executor in executors:
+        scheduler = getattr(executor.owner, "hsdp_scheduler", None)
+        if scheduler is not None and any(parameter_owners[id(parameter.sharded_param)] != 1
+                                         for parameter in scheduler.hsdp_state.hsdp_params):
+            raise ValueError("FSDP MoonEP expert parameters must not be shared with another module or parameter name")
     if any(executor.runtime is not None for executor in executors):
         raise ValueError("同一模型不能重复配置MoonEP运行时")
     if any(isinstance(executor, SparseMoonEPExecutor) for executor in executors):

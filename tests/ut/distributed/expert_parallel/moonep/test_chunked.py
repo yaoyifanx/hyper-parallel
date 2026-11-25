@@ -428,10 +428,10 @@ class TestChunkedMoonEP(unittest.TestCase):
         lookup.assert_called_once_with(group, device)
 
     @arg_mark(plat_marks=['cpu_linux'], level_mark='level0', card_mark='dryrun', essential_mark='essential')
-    def test_fused_home_gradients_preserve_microsteps_and_notify_fsdp(self):
+    def test_fused_home_gradients_preserve_microsteps_and_publish_delivery(self):
         """Feature: FSDP gradient accumulation in chunked execution.
         Description: Exercise both owner layouts across nonempty and empty microsteps.
-        Expectation: FP32 accumulators retain history and notify FSDP without BF16 home gradients.
+        Expectation: FP32 accumulators retain history and publish delivery without BF16 home gradients.
         """
         for transposed in (False, True):
             with self.subTest(transposed=transposed):
@@ -447,7 +447,7 @@ class TestChunkedMoonEP(unittest.TestCase):
                     uses_accumulated_grad=lambda _state: True,
                     accumulation_buffers=lambda _state: targets,
                     _layouts=lambda _state: ((None, transposed), (None, transposed)),
-                    notify_accumulated=notifications.append, pending=[])
+                    publish=lambda home, remote: notifications.append((home, remote)), pending=[])
                 model.hsdp_scheduler = scheduler
                 model._moonep_executor.gradient_extension = extension
                 for rows in (5, 0, 7):
@@ -475,5 +475,5 @@ class TestChunkedMoonEP(unittest.TestCase):
                     self.assertIsNone(model.down.grad)
                     self.assertFalse(backend._plans)
                     runtime.finish_step()
-                self.assertEqual(notifications, [scheduler] * 3)
+                self.assertEqual(notifications, [(None, None)] * 3)
                 self.assertEqual(runtime.statistics['home_wgrad_add_calls'], 6)
