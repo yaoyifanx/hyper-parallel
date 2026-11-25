@@ -41,23 +41,44 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class _Phase:
-    """Keep one phase's admitted storage alive through its last submitted reader."""
+class _ForwardPhase:
+    """Retain F/replay inputs and outputs until return/combine and activation saves.
+
+    Grouped transport owns the result (result=None); dense transport writes the
+    preallocated result. group_metadata is optional dense backward fanout, and
+    shared_tokens marks SHMEM aliases that must be copied before arena reuse.
+    """
 
     incoming: Any
     compute: Any
     returned: Any
     result: torch.Tensor | None
     arena_token: Any
-    score_gradient: torch.Tensor | None = None
-    output_gradient: torch.Tensor | None = None
     group_metadata: torch.Tensor | None = None
-    gradient: GradientPayload | None = None
     shared_tokens: bool = False
 
 
+@dataclass
+class _BackwardPhase:
+    """Retain B readers through dW completion, token return and arena retirement.
+
+    Grouped transport owns result/dProb (both optional here); dense transport
+    writes result and score_gradient. output_gradient is always the contiguous
+    source dY. gradient owns replica send/reduction storage until completion.
+    """
+
+    incoming: Any
+    compute: Any
+    returned: Any
+    result: torch.Tensor | None
+    arena_token: Any
+    score_gradient: torch.Tensor | None
+    output_gradient: torch.Tensor
+    gradient: GradientPayload
+
+
 def _prepare_forward(hidden: torch.Tensor, gate_up: list, down: list, intermediate: int,
-                     executor: Any, plan: Any, runtime: Any, scores: torch.Tensor | None = None) -> _Phase:
+                     executor: Any, plan: Any, runtime: Any, scores: torch.Tensor | None = None) -> _ForwardPhase:
     """Converge allocation failures once before either token direction starts."""
     phase, error = None, None
     token = runtime.arena.begin()
@@ -85,7 +106,7 @@ def _prepare_forward(hidden: torch.Tensor, gate_up: list, down: list, intermedia
                 route.forward_recv, route.forward_send, groups.row_slots, runtime.workspace, phase=2,
                 scores=incoming.scalars, output_rows=sum(route.forward_send),
                 score_bf16=groups.score_bf16, dependency=compute.ready)
-            phase = _Phase(incoming, compute, returned, None, token)
+            phase = _ForwardPhase(incoming=incoming, compute=compute, returned=returned, result=None, arena_token=token)
         else:
             group_metadata = (torch.empty((plan.route.received_rows, 8), dtype=torch.int64, device=hidden.device)
                              if executor.token_dedup and requires_forward_groups(executor.backward_ratio) else None)
@@ -113,8 +134,9 @@ def _prepare_forward(hidden: torch.Tensor, gate_up: list, down: list, intermedia
                                                    allocator=allocate_forward)
             returned = prepare_exchange(compute.output, plan.route, runtime.workspace, reverse=True,
                                         dependency=compute.ready, output=None if shared is None else shared[1])
-            phase = _Phase(incoming, compute, returned, hidden.new_empty(hidden.shape), token,
-                           group_metadata=group_metadata, shared_tokens=shared is not None)
+            phase = _ForwardPhase(incoming=incoming, compute=compute, returned=returned,
+                                  result=hidden.new_empty(hidden.shape), arena_token=token,
+                                  group_metadata=group_metadata, shared_tokens=shared is not None)
     except Exception as exc:
         error = exc
     try:
@@ -127,7 +149,7 @@ def _prepare_forward(hidden: torch.Tensor, gate_up: list, down: list, intermedia
 
 def _prepare_backward(dy: torch.Tensor, state: ExpertState, values: torch.Tensor, scores: torch.Tensor,
                       gate_up: list, down: list, executor: Any, plan: Any, runtime: Any, shapes: tuple,
-                      group_metadata: torch.Tensor | None) -> _Phase:
+                      group_metadata: torch.Tensor | None) -> _BackwardPhase:
     """Allocate one reverse phase, reusing source dV after dispatch has consumed it."""
     phase, error = None, None
     token = runtime.arena.begin()
@@ -223,7 +245,8 @@ def _prepare_backward(dy: torch.Tensor, state: ExpertState, values: torch.Tensor
                 scores=incoming.scalars, output_rows=sum(route.backward_send),
                 scalar_rows=route.source_choices.numel(), score_bf16=groups.score_bf16, dependency=compute.ready)
             result = None
-        phase = _Phase(incoming, compute, returned, result, token, ds, dy, gradient=gradient)
+        phase = _BackwardPhase(incoming=incoming, compute=compute, returned=returned, result=result, arena_token=token,
+                               score_gradient=ds, output_gradient=dy, gradient=gradient)
     except Exception as exc:
         error = exc
     try:

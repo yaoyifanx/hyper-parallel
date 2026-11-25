@@ -93,7 +93,8 @@ class TestDeviceDispatchRows(unittest.TestCase):
         lifecycle = SimpleNamespace(executions={}, statistics=Counter(),
                                     forward_key=lambda *args: 'key', complete=completed.append)
         weights = (torch.zeros(1), torch.zeros(1))
-        executor = SimpleNamespace(runtime=lifecycle, top_k=2, chunked=None)
+        executor = object.__new__(runtime.MoonEPExecutor)
+        executor.runtime, executor.top_k, executor.chunked = lifecycle, 2, None
         lifecycle.executions['key'] = executor, plan
         hidden = torch.zeros(2, 3)
         ids = torch.tensor([[0, 1], [0, 1]])

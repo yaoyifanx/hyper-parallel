@@ -102,7 +102,13 @@ class _ChunkIOPool:
 
 @dataclass
 class _ChunkPhaseBuffers:
-    """Two receive/return slots and caller-owned source accumulators."""
+    """Two IO slots owned by the pool, plus this phase's source accumulators.
+
+    Cached training F/replay keeps source_output and no return slots; uncached
+    F and B use return slots and FP32 output accumulation. Backward alone may
+    fill score_gradient. direct_receive entries are canonical views or None
+    for rounds needing permutation; the list never owns another buffer pool.
+    """
 
     receive: list[torch.Tensor]
     returned: list[torch.Tensor]
@@ -121,12 +127,14 @@ def _buffers(hidden: torch.Tensor, scores: torch.Tensor, chunks: ChunkLayout,
     sent = max((sum(chunk.spec.send_counts) for chunk in chunks), default=0)
     received = max((sum(chunk.spec.receive_counts) for chunk in chunks), default=0)
     identity = pool.source_indices(scores.numel()) if hidden.device.type == 'npu' else None
-    return _ChunkPhaseBuffers(pool.io_pair(hidden, 'receive', received),
-                    [] if save_source else pool.io_pair(hidden, 'returned', sent),
-                    hidden.new_zeros(hidden.shape, dtype=hidden.dtype if save_source else torch.float32),
-                    None,
-                    source_cache if source_cache is not None else hidden.new_empty(
-                        (scores.numel() if save_source else 0, width)), save_source, source_indices=identity)
+    return _ChunkPhaseBuffers(receive=pool.io_pair(hidden, 'receive', received),
+                              returned=[] if save_source else pool.io_pair(hidden, 'returned', sent),
+                              output=hidden.new_zeros(hidden.shape,
+                                                      dtype=hidden.dtype if save_source else torch.float32),
+                              score_gradient=None,
+                              source_output=source_cache if source_cache is not None else hidden.new_empty(
+                                  (scores.numel() if save_source else 0, width)),
+                              cache_return=save_source, source_indices=identity)
 
 
 def _exchange(output: torch.Tensor, value: torch.Tensor, receive: tuple[int, ...],

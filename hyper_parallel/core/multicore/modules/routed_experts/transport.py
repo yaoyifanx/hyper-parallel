@@ -293,6 +293,17 @@ class PreparedExchange:
     Instances belong to one workspace and one directional sequence snapshot.
     Preparation does not reserve or advance that sequence. The caller must
     converge all phase preparation failures before submitting any payload.
+
+    source/value are [selection_rows, hidden] BF16 matrices. route supplies
+    expert/peer coordinates; indices maps optional source choices. send,
+    receive, offsets and host_offsets bind the same directional packet spans.
+    progress/slots retain the native protocol cells. initialized fences table
+    production; source_admitted protects source reuse; complete joins the final
+    transport reader. dependency/ready cover partial expert readiness rather
+    than full completion. dedup_state/group_metadata are optional only in the
+    admitted dedup/reduce modes; reverse/mapped and the ratio fields retain
+    their original packet interpretation. generation/submitted are one-shot
+    workspace protocol state, not disposable bookkeeping.
     """
 
     value: torch.Tensor
@@ -513,12 +524,15 @@ def prepare_exchange(source: torch.Tensor, route: RouteDescriptor, workspace: Ri
     # One record covers all metadata and the optional GM-table initialization.
     # Re-recording the same event adds an unnecessary reset on counted FD.
     initialized.record(current)
-    return PreparedExchange(value, ready, source, route, workspace, reverse, mapping is not None,
-                            indices, send, receive, offsets, tuple(tuple(row) for row in host_offsets),
-                            progress, slots, dependency, initialized, torch.npu.Event(), torch.npu.Event(),
-                            workspace.metadata.get(("transport_generation", int(reverse)), 0),
-                            dedup_state, group_metadata, reduce, publish_each_block, reduce_dense_ratio,
-                            forward_compact_max_unique_ratio)
+    return PreparedExchange(value=value, ready=ready, source=source, route=route, workspace=workspace,
+                            reverse=reverse, mapped=mapping is not None, indices=indices, send=send, receive=receive,
+                            offsets=offsets, host_offsets=tuple(tuple(row) for row in host_offsets),
+                            progress=progress, slots=slots, dependency=dependency, initialized=initialized,
+                            source_admitted=torch.npu.Event(), complete=torch.npu.Event(),
+                            generation=workspace.metadata.get(("transport_generation", int(reverse)), 0),
+                            dedup_state=dedup_state, group_metadata=group_metadata, reduce=reduce,
+                            publish_each_block=publish_each_block, reduce_dense_ratio=reduce_dense_ratio,
+                            forward_compact_max_unique_ratio=forward_compact_max_unique_ratio)
 
 
 def _check_dependency(dependency: ExpertReadiness | None, route: RouteDescriptor,

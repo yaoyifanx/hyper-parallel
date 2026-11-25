@@ -28,7 +28,17 @@ from hyper_parallel.core.multicore.modules.routed_experts.workspace import RingW
 
 @dataclass
 class GroupExchange:
-    """Own one admitted packet phase, including outputs, producer fences and sequences."""
+    """Own grouped transport storage from preparation through wait/last readers.
+
+    value is [output_rows, hidden]: BF16 for phase 1/3, FP32 for phase 2/4.
+    scalars is FP32 [scalar_rows]. inputs retains X/dY, optional scores and
+    saved vectors; tables retains source-token/member/peer/tile coordinates.
+    Send/receive tuples count group rows in EP-peer order. config carries the
+    phase and generation; progress counts per-peer/lane work. initialized
+    fences preparation, source_admitted joins the prior reader, complete joins
+    transport at wait, and dependency/ready describe partial expert readiness.
+    generation/submitted reject reuse without discarding any in-flight owner.
+    """
 
     workspace: RingWorkspace
     value: torch.Tensor
@@ -158,8 +168,10 @@ def prepare_group_exchange(value: torch.Tensor, send_members: torch.Tensor, rece
         None if ready is None else ready.flags)
     initialized = torch.npu.Event()
     initialized.record(torch.npu.current_stream(device))
-    return GroupExchange(workspace, output, scalars, inputs, tables, config, progress, send_counts, receive_counts,
-                         initialized, torch.npu.Event(), torch.npu.Event(), dependency, ready, generation)
+    return GroupExchange(workspace=workspace, value=output, scalars=scalars, inputs=inputs, tables=tables,
+                         config=config, progress=progress, send_counts=send_counts, receive_counts=receive_counts,
+                         initialized=initialized, source_admitted=torch.npu.Event(), complete=torch.npu.Event(),
+                         dependency=dependency, ready=ready, generation=generation)
 
 
 def submit_group_exchange(work: GroupExchange) -> GroupExchange:

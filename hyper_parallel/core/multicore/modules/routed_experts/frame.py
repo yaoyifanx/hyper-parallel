@@ -34,7 +34,16 @@ class ExpertState:
 
 @dataclass
 class LinearWork:
-    """Keep one GEMM's operands, output, metadata and fresh publication cells alive."""
+    """Keep one GEMM alive from prepare_linear through its last device reader.
+
+    x is BF16 [rows, in_features] in expert-major order; weights contains one
+    current logical matrix per active expert. result is BF16 [rows, out_features].
+    The INT64 weight_table stores addresses, so weights must also stay alive.
+    Device tasks/config describe tiles; schedule_workspace belongs to this
+    submission. Empty work has no table/tasks/config/ready and zero cores.
+    initialized fences metadata; ready optionally publishes output rows.
+    submitted belongs to owner and prevents reusing one-shot publication cells.
+    """
 
     owner: object
     x: torch.Tensor
@@ -53,7 +62,16 @@ class LinearWork:
 
 @dataclass
 class GradientWork:
-    """Keep complete expert dW outputs; mapped views may alias real g or the peer send buffer."""
+    """Retain dW operands from gradient preparation through the complete kernel.
+
+    BF16 x/dy share expert-major row boundaries. Standalone result is FP32
+    [experts, x_features, dy_features]. Mapped result is a tuple of physical
+    FP32 matrices aliasing owner g or disjoint replica-send slices; transposed
+    preparation swaps the operands before binding those matrices. output_table
+    holds addresses and cannot replace strong references to result. Empty work
+    has no tasks/config/table and zero cores. initialized fences metadata;
+    owner/submitted enforce a single submission before the last dW reader.
+    """
 
     owner: object
     x: torch.Tensor
@@ -74,12 +92,20 @@ class ForwardWork:
 
     owner: object
     activation: torch.Tensor
-    output: torch.Tensor
-    ready: ExpertReadiness | None
     state: ExpertState
     up: LinearWork
     down: LinearWork
     submitted: bool = False
+
+    @property
+    def output(self) -> torch.Tensor:
+        """Borrow the projection output without making a second reference slot."""
+        return self.down.result
+
+    @property
+    def ready(self) -> ExpertReadiness | None:
+        """Borrow the projection producer fence, including its empty-work None."""
+        return self.down.ready
 
 
 @dataclass
@@ -95,13 +121,8 @@ class BackwardWork:
     owner: object
     dv: torch.Tensor
     state: ExpertState
-    da: torch.Tensor
     dz: torch.Tensor
     activation: torch.Tensor
-    output: torch.Tensor
-    ready: ExpertReadiness | None
-    down_gradient: torch.Tensor | tuple[torch.Tensor, ...]
-    gate_gradient: torch.Tensor | tuple[torch.Tensor, ...]
     da_work: LinearWork
     dx_work: LinearWork
     down_work: GradientWork
@@ -118,3 +139,28 @@ class BackwardWork:
     def dx(self) -> torch.Tensor:
         """Return the already allocated input-gradient view."""
         return self.output
+
+    @property
+    def da(self) -> torch.Tensor:
+        """Borrow da_work.result while its prepared work retains the storage."""
+        return self.da_work.result
+
+    @property
+    def output(self) -> torch.Tensor:
+        """Borrow dx_work.result while its prepared work retains the storage."""
+        return self.dx_work.result
+
+    @property
+    def ready(self) -> ExpertReadiness | None:
+        """Borrow dx_work.ready while its prepared work retains the storage."""
+        return self.dx_work.ready
+
+    @property
+    def down_gradient(self) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Borrow down_work.result while its prepared work retains the storage."""
+        return self.down_work.result
+
+    @property
+    def gate_gradient(self) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Borrow gate_work.result while its prepared work retains the storage."""
+        return self.gate_work.result

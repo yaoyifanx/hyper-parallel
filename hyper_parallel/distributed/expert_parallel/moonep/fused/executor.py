@@ -35,6 +35,7 @@ from hyper_parallel.distributed.expert_parallel.moonep.device_planning import Ho
 from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import (
     MoonEPGradientExtension, register_fsdp_extensions,
 )
+from hyper_parallel.distributed.expert_parallel.moonep.entry import MoonEPEntry
 from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey, MoonEPLifecycle
 from hyper_parallel.distributed.expert_parallel.moonep.streams import communication_stream
 from hyper_parallel.distributed.expert_parallel.moonep.fused.autograd import SparseExpertFunction
@@ -584,8 +585,10 @@ class SparseMoonEPRuntime(MoonEPLifecycle):
         self.closed = True
 
 
-class SparseMoonEPExecutor:
+class SparseMoonEPExecutor(MoonEPEntry):
     """Provide real token ranges and replica weights to independent native kernels."""
+
+    _unconfigured_message = 'configure_moonep must run after wrapping the model with FSDP'
 
     def __init__(self, owner: torch.nn.Module, read_weights: Callable, *, ep_group: Any, ep_size: int,
                  num_experts: int, top_k: int, replica_capacity: int | None = None,
@@ -796,12 +799,10 @@ class SparseMoonEPExecutor:
                 "because replay errors are not collectively converged"
             ) from error
 
-    def __call__(self, hidden: torch.Tensor, ids: torch.Tensor, scores: torch.Tensor, *,
-                 expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+    def _execute_prepared(self, hidden: torch.Tensor, ids: torch.Tensor, scores: torch.Tensor,
+                          key: ExecutionKey, *,
+                          expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         """Execute using the invocation and replica lease established before computation."""
-        if self.runtime is None:
-            raise RuntimeError("configure_moonep must run after wrapping the model with FSDP")
-        key = self.runtime.forward_key(self, hidden, ids, scores, expert_weights)
         scores = scores.contiguous()
         home = self.read_weights() if expert_weights is None else expert_weights
         self._validate_inputs(hidden, ids, scores, home)

@@ -27,7 +27,7 @@ from hyper_parallel.distributed.expert_parallel.moonep.peer_token_plan import (
     _member_table, _peer_rows, _prefix, _scatter_rows,
 )
 from hyper_parallel.distributed.expert_parallel.moonep.token_dedup import (
-    TokenDedup, materialize_owned_tables, failed_local_dedup, finish_dedup, prepare_local_dedup,
+    NativeTokenRoute, materialize_owned_tables, failed_local_dedup, finish_dedup, prepare_local_dedup,
 )
 
 
@@ -35,7 +35,7 @@ from hyper_parallel.distributed.expert_parallel.moonep.token_dedup import (
 class GroupPlan:
     """Original choice identities and expert row maps shared by all packet phases."""
 
-    token_transport: TokenDedup
+    token_transport: NativeTokenRoute
     source_forward: torch.Tensor
     source_backward: torch.Tensor
     target_forward: torch.Tensor
@@ -158,11 +158,20 @@ def compile_group_plan(plan: Any, executor: Any, hidden: torch.Tensor, scores: t
             score_lanes=max(1, scores.element_size() // hidden.element_size()),
             target_row_values=target_wire if local_error is None else None, prepare=prepare_members)
         source_members = prepared['members']
-        return GroupPlan(dedup, source_members[0][:sum(dedup.forward_send)],
-                         source_members[1][:sum(dedup.backward_send)],
-                         dedup.forward_target_members.reshape(-1, executor.top_k),
-                         dedup.backward_target_members.reshape(-1, executor.top_k),
-                         row_slots, scores.dtype == torch.bfloat16, prepared['geometry'])
+        source_forward = source_members[0][:sum(dedup.forward_send)]
+        source_backward = source_members[1][:sum(dedup.backward_send)]
+        target_forward = dedup.forward_target_members.reshape(-1, executor.top_k)
+        target_backward = dedup.backward_target_members.reshape(-1, executor.top_k)
+        native_route = NativeTokenRoute(
+            forward_tokens=dedup.forward_tokens, forward_send=dedup.forward_send, forward_recv=dedup.forward_recv,
+            backward_tokens=dedup.backward_tokens, backward_send=dedup.backward_send, backward_recv=dedup.backward_recv,
+            source_choices=dedup.source_choices, forward_source_members=dedup.forward_source_members,
+            backward_source_members=dedup.backward_source_members, width=dedup.width,
+            reduction_scales=dedup.reduction_scales)
+        return GroupPlan(token_transport=native_route, source_forward=source_forward, source_backward=source_backward,
+                         target_forward=target_forward, target_backward=target_backward,
+                         row_slots=row_slots, score_bf16=scores.dtype == torch.bfloat16,
+                         receive_geometry=prepared['geometry'])
     except Exception:
         # Every fallible plan preparation is covered by finish_dedup's common
         # admission. A second scalar all-reduce/host read adds no safety here.

@@ -307,8 +307,9 @@ class NativeExpertCompute:
         current = torch.npu.current_stream(self.device)
         current.wait_event(self.initialized)
         if not weights:
-            return LinearWork(self, x, weights, None, result, None, None,
-                              self.empty_workspace, self.initialized, False, 0, None)
+            return LinearWork(owner=self, x=x, weights=weights, weight_table=None, result=result, tasks=None,
+                              config=None, schedule_workspace=self.empty_workspace, initialized=self.initialized,
+                              transposed=False, cores=0, ready=None)
         tasks, config, expected, expected_device, progress, initialized = self._prepare_linear_metadata(
             x, cols, transposed, publish, current)
         # Each frame binds current FSDP storage; a prior execution's addresses are invalid.
@@ -328,8 +329,9 @@ class NativeExpertCompute:
             initialized.record(current)
         else:
             initialized = ready.admitted
-        return LinearWork(self, x, weights, weight_table, result, tasks, config, schedule_workspace,
-                          initialized, transposed, cores, ready)
+        return LinearWork(owner=self, x=x, weights=weights, weight_table=weight_table, result=result, tasks=tasks,
+                          config=config, schedule_workspace=schedule_workspace, initialized=initialized,
+                          transposed=transposed, cores=cores, ready=ready)
 
     def run_linear(self, work: LinearWork, dependency: ExpertReadiness | None = None) -> tuple:
         """Submit prepared GEMM storage; input readiness may arrive from another stream."""
@@ -382,7 +384,8 @@ class NativeExpertCompute:
         current = torch.npu.current_stream(self.device)
         current.wait_event(self.initialized)
         if not self.boundaries:
-            return GradientWork(self, x, dy, result, None, None, self.initialized, 0)
+            return GradientWork(owner=self, x=x, dy=dy, result=result, tasks=None, config=None,
+                                initialized=self.initialized, cores=0)
         key = x.shape[1], dy.shape[1]
         metadata = self.gradient_metadata.get(key)
         if metadata is None:
@@ -395,7 +398,8 @@ class NativeExpertCompute:
             self.gradient_metadata[key] = metadata
         tasks, config, initialized = metadata
         current.wait_event(initialized)
-        return GradientWork(self, x, dy, result, tasks, config, initialized, min(24, tasks.shape[0]))
+        return GradientWork(owner=self, x=x, dy=dy, result=result, tasks=tasks, config=config,
+                            initialized=initialized, cores=min(24, tasks.shape[0]))
 
     def prepare_mapped_gradient(self, x: torch.Tensor, dy: torch.Tensor,
                                 outputs: Sequence[torch.Tensor], transposed: bool) -> GradientWork:
@@ -409,7 +413,8 @@ class NativeExpertCompute:
             _check_tensor(output, (left.shape[1], right.shape[1]), torch.float32, self.device, "mapped dW")
             _check_output_aliases(output, x, dy, allow_disjoint_storage=True)
         if not self.boundaries:
-            return GradientWork(self, left, right, tuple(outputs), None, None, self.initialized, 0)
+            return GradientWork(owner=self, x=left, dy=right, result=tuple(outputs), tasks=None, config=None,
+                                initialized=self.initialized, cores=0)
         tasks = upload_metadata(gradient_tasks(self.boundaries, left.shape[1], right.shape[1]), self.device)
         maximum = max(end - start for start, end in zip((0, *self.boundaries[:-1]), self.boundaries))
         config = upload_metadata(_gradient_config(left.shape[1], right.shape[1], maximum), self.device)
@@ -417,8 +422,9 @@ class NativeExpertCompute:
             torch.tensor([value.data_ptr() for value in outputs], dtype=torch.int64), self.device)
         initialized = torch.npu.Event()
         initialized.record(torch.npu.current_stream(self.device))
-        return GradientWork(self, left, right, tuple(outputs), tasks, config, initialized,
-                            min(24, tasks.shape[0]), output_table=pointers, transposed=transposed)
+        return GradientWork(owner=self, x=left, dy=right, result=tuple(outputs), tasks=tasks, config=config,
+                            initialized=initialized, cores=min(24, tasks.shape[0]), output_table=pointers,
+                            transposed=transposed)
 
     def run_gradient(self, work: GradientWork) -> torch.Tensor:
         """Submit an already allocated expert gradient and retain its input lifetimes."""
@@ -463,8 +469,7 @@ class NativeExpertCompute:
         _check_output_aliases(output, x, up.result, *gate, *down)
         projection = self.prepare_linear(activation, down, x.shape[1], publish=True, output=output)
         state = ExpertState(x, up.result)
-        return ForwardWork(self, activation, projection.result,
-                           projection.ready, state, up, projection)
+        return ForwardWork(owner=self, activation=activation, state=state, up=up, down=projection)
 
     @torch.no_grad()
     def run_forward(self, work: ForwardWork | PipelineForwardWork, dependency: ExpertReadiness | None = None) -> tuple:
@@ -555,8 +560,8 @@ class NativeExpertCompute:
             initialized.record(torch.npu.current_stream(self.device))
             gradient_ready = ProducerFence(flags, initialized,
                                            None if dx_work.ready is None else dx_work.ready.poll_after)
-        return BackwardWork(self, dv, state, da, dz, activation, dx, dx_work.ready,
-                            down_work.result, gate_work.result, da_work, dx_work, down_work, gate_work,
+        return BackwardWork(owner=self, dv=dv, state=state, dz=dz, activation=activation,
+                            da_work=da_work, dx_work=dx_work, down_work=down_work, gate_work=gate_work,
                             pipeline=pipeline, early_experts=priorities, gradient_ready=gradient_ready,
                             consume_preactivation=consume_preactivation,
                             w2_before_input_grad=w2_before_input_grad, consume_derivative=consume_derivative)

@@ -128,8 +128,6 @@ class PipelineForwardWork:
     """Retain prepared operands until C has joined the independent V service."""
 
     owner: object
-    inputx: torch.Tensor
-    z: torch.Tensor
     activation: torch.Tensor
     output: torch.Tensor
     ready: ExpertReadiness | None
@@ -147,6 +145,16 @@ class PipelineForwardWork:
     transposed: bool
     cores: int
     submitted: bool = False
+
+    @property
+    def inputx(self) -> torch.Tensor:
+        """Return the saved expert input retained by this submission."""
+        return self.state.x
+
+    @property
+    def z(self) -> torch.Tensor:
+        """Return the saved preactivation, with its original layout and identity."""
+        return self.state.preact
 
 
 class ForwardPipeline:
@@ -295,9 +303,11 @@ class ForwardPipeline:
         initialized, vector_complete = torch.npu.Event(), torch.npu.Event()
         initialized.record(current)
         vector_complete.record(current)
-        return PipelineForwardWork(self, x, z, activation, output, ready, ExpertState(x, z), gate, down,
-                                   gate_table, down_table, tasks, config, mailboxes, initialized,
-                                   vector_complete, self.vector_stream, transposed, cores)
+        return PipelineForwardWork(owner=self, activation=activation, output=output, ready=ready,
+                                   state=ExpertState(x, z), gate=gate, down=down,
+                                   gate_table=gate_table, down_table=down_table, tasks=tasks, config=config,
+                                   mailboxes=mailboxes, initialized=initialized, vector_complete=vector_complete,
+                                   vector_stream=self.vector_stream, transposed=transposed, cores=cores)
 
     def _check_dependency(self, work: PipelineForwardWork, dependency: ExpertReadiness | None) -> None:
         if dependency is None:

@@ -157,7 +157,7 @@ class TestChunkedMoonEP(unittest.TestCase):
         _, allocation, _ = select_allocation(counts, 2)
         route = route_geometry(counts, allocation, 0, 2)
         complete = round_geometry(route, 0, 3)
-        short = RoundGeometry(*(value[:1] for value in complete.tensors()))
+        short = RoundGeometry(*(value[:1] for value in complete.to_graph_args()))
         ids = torch.empty(0, dtype=torch.int64)
         with patch.object(planning, 'compile_round_geometry', side_effect=[short, complete]) as build:
             with patch.object(planning, 'HostControl', wraps=HostControl) as export:

@@ -38,6 +38,7 @@ from hyper_parallel.distributed.expert_parallel.moonep.device_dispatch import (
 from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import (
     MoonEPGradientExtension, register_fsdp_extensions,
 )
+from hyper_parallel.distributed.expert_parallel.moonep.entry import MoonEPEntry
 from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey, MoonEPLifecycle
 from hyper_parallel.distributed.expert_parallel.moonep.layout import RouteGeometry, route_geometry
 from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor, SparseMoonEPRuntime
@@ -960,8 +961,10 @@ class _MoEFunction(torch.autograd.Function):
         return dx.reshape(ctx.input_shape), hg, hd, None, None, None
 
 
-class MoonEPExecutor:
+class MoonEPExecutor(MoonEPEntry):
     """接收原始router结果，在实际experts模块边界内执行脚本MoonEP。"""
+
+    _unconfigured_message = 'configure_moonep must bind the expert lifecycle after FSDP wrapping'
 
     def __init__(self, owner: torch.nn.Module, read_weights: Callable, *, ep_group: Any,
                  ep_size: int, num_experts: int, top_k: int, replica_capacity: int | None = None,
@@ -1047,7 +1050,7 @@ class MoonEPExecutor:
                     """Build placement and route tensors from the same gathered count matrix."""
                     placement, status = select_device_allocation(table, capacity)
                     route = route_geometry(table, placement, rank, slots)
-                    return placement, status, *route.tensors()
+                    return placement, status, *route.to_graph_args()
 
                 if self.token_dedup:
                     outputs = plan_tables(counts)
@@ -1056,7 +1059,7 @@ class MoonEPExecutor:
                         self.runtime.planning_graphs[key] = TableGraph(plan_tables, counts)
                     outputs = self.runtime.planning_graphs[key](counts)
                 allocation, metrics = outputs[:2]
-                geometry = RouteGeometry(*outputs[2:])
+                geometry = RouteGeometry.from_graph_args(outputs[2:])
             else:
                 allocation, metrics = select_device_allocation(counts, self.replica_capacity)
         self.runtime.statistics["plans"] += 1
@@ -1173,12 +1176,11 @@ class MoonEPExecutor:
                 self.runtime.statistics["dedup_route_samples"] += 1
                 self.runtime.statistics["dedup_dense_fallbacks"] += int(dedup.saved_rows == 0)
 
-    def __call__(self, hidden: torch.Tensor, ids: torch.Tensor, scores: torch.Tensor,
-                 *, expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+    def _execute_prepared(self, hidden: torch.Tensor, ids: torch.Tensor, scores: torch.Tensor,
+                          key: ExecutionKey, *,
+                          expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         """Consume hook-prepared weights and execute the chosen token backend."""
-        if self.runtime is None:
-            raise RuntimeError("configure_moonep must bind the expert lifecycle after FSDP wrapping")
-        key = self.runtime.forward_key(self, hidden, ids, scores, expert_weights)
+        del ids
         _, plan = self.runtime.executions[key]
         weights = expert_weights if expert_weights is not None else self.read_weights()
         if self.chunked is not None:

@@ -63,7 +63,17 @@ class WeightLease:
 
 @dataclass
 class GradientPayload:
-    """Own one prepared replica return from remote readiness through owner reduction."""
+    """Own one replica gradient return until complete_gradients consumes it.
+
+    Ordinary gradients are FP32 active-expert gate/down tables; outputs are
+    BF16 home-expert tables and reduction is an ordered owner sum. Accumulated
+    gradients are per-expert FP32 mapped views, outputs alias real owner g,
+    reduction is None and accumulated is True. buffers keeps exact send/receive
+    staging alive through transport, including on ranks with zero local rows.
+    transfer/indices describe peer fragments and active-expert slots; producer
+    fences dW writes. ready is filled only after submission, while finished
+    prevents repeated completion. owner keeps this protocol in one domain.
+    """
 
     owner: Any
     gradients: tuple[torch.Tensor, torch.Tensor]
@@ -339,7 +349,8 @@ class TransferDomain:
                 groups[group].append(buffers[1][offset:offset + fragment.elements].view(targets[group].shape))
                 offset += fragment.elements
         reduction = prepare_ordered_sum(groups, targets, local)
-        return GradientPayload(self, gradients, outputs, buffers, prepared, indices, producer, reduction)
+        return GradientPayload(owner=self, gradients=gradients, outputs=outputs, buffers=buffers, transfer=prepared,
+                               indices=indices, producer=producer, reduction=reduction)
 
     def prepare_accumulation_targets(self, active: tuple[int, ...], home_count: int, outputs: tuple,
                                      transfer: ReplicaTransfer | None, *, staging: tuple) -> tuple:
@@ -411,8 +422,8 @@ class TransferDomain:
                 if value.device != outputs[role].device or value.shape != shape or value.data_ptr() != address:
                     raise ValueError("direct gradients must match their exact owner or peer-ordered send slice")
         indices = {expert: index for index, expert in enumerate(active)}
-        return GradientPayload(self, gradients, outputs, buffers, prepared, indices, producer, None,
-                               accumulated=True)
+        return GradientPayload(owner=self, gradients=gradients, outputs=outputs, buffers=buffers, transfer=prepared,
+                               indices=indices, producer=producer, reduction=None, accumulated=True)
 
     @torch.no_grad()
     @_submission

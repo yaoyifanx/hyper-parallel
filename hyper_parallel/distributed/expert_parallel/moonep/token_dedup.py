@@ -204,18 +204,57 @@ class TokenDedup:
             scatter/write rounding; FP32 NPU sums use CANN's deterministic
             gather-and-reduce operation, with one writer per output vector.
         """
-        if values.device.type == "npu" and values.dtype == torch.float32 and rows and values.shape[0]:
-            # TorchNPU is optional for CPU/CUDA users. Drop mode admits ragged
-            # members; the singleton capacity axis is a view, not H-vector padding.
-            import torch_npu  # pylint: disable=import-outside-toplevel
+        return _sum_rows(values, lookup, rows, members, self.width, self.reduction_scales)
 
-            table = members.reshape(rows, -1)
-            fan_in = min(table.shape[1], values.shape[0])
-            return torch_npu.npu_moe_finalize_routing(
-                values.unsqueeze(1), None, None, None, self.reduction_scales[:rows, :fan_in],
-                table[:, :fan_in].reshape(-1), None, 3)
-        result = values.new_zeros((rows, self.width))
-        return result.index_add_(0, lookup, values)
+
+@dataclass(frozen=True)
+class NativeTokenRoute:
+    """Native peer/token coordinates; packet-only NF tables stay construction-local.
+
+    Tokens index original source rows; source_choices retains the original
+    selection extent. Send/recv tuples are EP-peer counts. Source members are
+    INT32 row-group tables with -1 for absent members. All tensors borrow the
+    owned packing produced by finish_dedup; this view allocates no device data.
+    """
+
+    forward_tokens: torch.Tensor
+    forward_send: tuple[int, ...]
+    forward_recv: tuple[int, ...]
+    backward_tokens: torch.Tensor
+    backward_send: tuple[int, ...]
+    backward_recv: tuple[int, ...]
+    source_choices: torch.Tensor
+    forward_source_members: torch.Tensor
+    backward_source_members: torch.Tensor
+    width: int
+    reduction_scales: torch.Tensor
+
+    @property
+    def saved_rows(self) -> int:
+        """Count omitted forward vectors using the original selection extent."""
+        return self.source_choices.numel() - sum(self.forward_send)
+
+    def sum_rows(self, values: torch.Tensor, lookup: torch.Tensor, rows: int,
+                 members: torch.Tensor) -> torch.Tensor:
+        """Reduce native partials with the same implementation used by NF."""
+        return _sum_rows(values, lookup, rows, members, self.width, self.reduction_scales)
+
+
+def _sum_rows(values: torch.Tensor, lookup: torch.Tensor, rows: int, members: torch.Tensor,
+              width: int, reduction_scales: torch.Tensor) -> torch.Tensor:
+    """Preserve the shared NF/native reduction dtype and member-table rounding."""
+    if values.device.type == "npu" and values.dtype == torch.float32 and rows and values.shape[0]:
+        # TorchNPU is optional for CPU/CUDA users. Drop mode admits ragged
+        # members; the singleton capacity axis is a view, not H-vector padding.
+        import torch_npu  # pylint: disable=import-outside-toplevel
+
+        table = members.reshape(rows, -1)
+        fan_in = min(table.shape[1], values.shape[0])
+        return torch_npu.npu_moe_finalize_routing(
+            values.unsqueeze(1), None, None, None, reduction_scales[:rows, :fan_in],
+            table[:, :fan_in].reshape(-1), None, 3)
+    result = values.new_zeros((rows, width))
+    return result.index_add_(0, lookup, values)
 
 
 class _DispatchWithScores(torch.autograd.Function):

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import torch
 
@@ -25,40 +25,90 @@ from hyper_parallel.distributed.expert_parallel.moonep.device_planning import Ta
 
 @dataclass(frozen=True)
 class RouteGeometry:
-    """Small device tables; active home slots precede a sorted replica suffix."""
+    """Placement tables created by route_geometry and consumed while compiling a plan.
 
+    R is the EP size, E the global expert count and S=E/R+replica capacity.
+    All counters describe selection rows, not unique token rows. Expert ids
+    are global except send_ids, which indexes this rank's home expert prefix.
+    These tensors survive graph export until the plan/chunk maps are compiled.
+    """
+
+    # [R, E]: source intervals in each expert's global selection axis.
     source_starts: torch.Tensor
+    # [E, R]: cumulative destination quota on the same expert axis.
     target_ends: torch.Tensor
+    # [E, R]: this source's rows per expert and destination.
     send_rows: torch.Tensor
+    # [R, E]: rows from each source received on this rank.
     receive_rows: torch.Tensor
+    # [R, R]: aggregate selection rows from source to destination.
     peer_rows: torch.Tensor
+    # [S]: home experts then sorted replica slots, including inactive capacity.
     active: torch.Tensor
+    # [S]: actual rows per slot; zero marks an unused replica slot.
     groups: torch.Tensor
+    # [R]: home matrices sent to each destination.
     weight_send: torch.Tensor
+    # [R]: replica matrices received from each home rank.
     weight_recv: torch.Tensor
+    # [E]: local home ids in peer order; only weight_send.sum() is valid.
     send_ids: torch.Tensor
+    # Scalar: largest total selection count received by any rank.
     max_receive_rows: torch.Tensor
 
-    def tensors(self) -> tuple[torch.Tensor, ...]:
-        """Expose graph inputs without dataclasses.astuple deep-copying tensor storage."""
-        return tuple(getattr(self, field.name) for field in fields(self))
+    def to_graph_args(self) -> tuple[torch.Tensor, ...]:
+        """Export the fixed eleven-tensor graph ABI without copying storage."""
+        return (self.source_starts, self.target_ends, self.send_rows, self.receive_rows,
+                self.peer_rows, self.active, self.groups, self.weight_send, self.weight_recv,
+                self.send_ids, self.max_receive_rows)
+
+    @classmethod
+    def from_graph_args(cls, tensors: tuple[torch.Tensor, ...]) -> RouteGeometry:
+        """Decode exactly the route ABI; business fields cannot grow it implicitly."""
+        (source_starts, target_ends, send_rows, receive_rows, peer_rows, active, groups,
+         weight_send, weight_recv, send_ids, max_receive_rows) = tensors
+        return cls(source_starts=source_starts, target_ends=target_ends, send_rows=send_rows,
+                   receive_rows=receive_rows, peer_rows=peer_rows, active=active, groups=groups,
+                   weight_send=weight_send, weight_recv=weight_recv, send_ids=send_ids,
+                   max_receive_rows=max_receive_rows)
 
 
 @dataclass(frozen=True)
 class RoundGeometry:
-    """Tensor intervals for all rounds, without any token-length CPU arrays."""
+    """Per-round selection intervals created before the plan's single host export.
 
+    Q is the round bucket, R the EP size, E the expert count and S the slot
+    capacity. Starts use wire or canonical row coordinates as documented below.
+    Unused bucket rounds have zero counts. ChunkMetadata owns these tables
+    until its last chunk/replay consumer; control alone is copied to host.
+    """
+
+    # [Q, E, R]: source peer-wire offsets.
     send_starts: torch.Tensor
+    # [Q, E, R]: outgoing selection counts.
     send_rows: torch.Tensor
+    # [Q, R, S]: round receive-wire offsets.
     receive_starts: torch.Tensor
+    # [Q, R, S]: incoming selection counts per slot.
     receive_rows: torch.Tensor
+    # [Q, R, S]: full expert-major activation offsets.
     canonical_starts: torch.Tensor
+    # [Q, S]: compute rows for each active expert slot.
     groups: torch.Tensor
+    # [Q, 2*R+5]: peer counts, slot bounds, identity flags and arena offset.
     control: torch.Tensor
 
-    def tensors(self) -> tuple[torch.Tensor, ...]:
-        """Return graph outputs in the dataclass constructor's stable field order."""
-        return tuple(getattr(self, field.name) for field in fields(self))
+    def to_graph_args(self) -> tuple[torch.Tensor, ...]:
+        """Export the fixed seven-tensor round ABI in its original order."""
+        return (self.send_starts, self.send_rows, self.receive_starts, self.receive_rows,
+                self.canonical_starts, self.groups, self.control)
+
+    @classmethod
+    def from_graph_args(cls, tensors: tuple[torch.Tensor, ...]) -> RoundGeometry:
+        """Decode graph-owned tensors without cloning, casting or changing views."""
+        send_starts, send_rows, receive_starts, receive_rows, canonical_starts, groups, control = tensors
+        return cls(send_starts=send_starts, send_rows=send_rows, receive_starts=receive_starts,
+                   receive_rows=receive_rows, canonical_starts=canonical_starts, groups=groups, control=control)
 
 
 @dataclass(frozen=True)
@@ -100,14 +150,16 @@ def compile_round_geometry(route: RouteGeometry, rank: int, chunk_rows: int,
     required = max(1, 1 << (max(1, estimate) - 1).bit_length())
     previous = graphs.get(key)
     if previous is None or previous.capacity < required:
-        def program(actual, *parts):
-            return round_geometry(RouteGeometry(*parts), rank, required, valid_rounds=actual).tensors()
+        def program(actual: torch.Tensor, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            """Keep the round graph's original route inputs and fixed output ABI."""
+            return round_geometry(RouteGeometry.from_graph_args(parts), rank, required,
+                                  valid_rounds=actual).to_graph_args()
 
         graphs[key] = TableGraph(program, extent, capacity=required)
     if chunk_rows > torch.iinfo(extent.dtype).max - 2**20:
         extent = extent.long()
     actual = (extent + chunk_rows - 1) // chunk_rows
-    return RoundGeometry(*graphs[key](actual, *route.tensors()))
+    return RoundGeometry.from_graph_args(graphs[key](actual, *route.to_graph_args()))
 
 
 def route_geometry(counts: torch.Tensor, allocation: torch.Tensor, rank: int, capacity: int) -> RouteGeometry:
