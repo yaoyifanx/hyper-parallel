@@ -27,8 +27,9 @@ from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.multicore.modules.routed_experts import transport
 from hyper_parallel.distributed.expert_parallel.moonep import configure_moonep, wrap_moonep_checkpoint
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutor, local_tensor
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import MoonEPExecutor
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_parameter_resources import local_tensor
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import SparseMoonEPExecutor
 
 
 class Experts(torch.nn.Module):
@@ -206,7 +207,7 @@ def run(args: argparse.Namespace) -> None:
         per_expert_errors.append([float(value) for value in expert_errors])
         if args.save_gradients:
             gradients.append(local_tensor(value.grad).detach().cpu())
-    runtime.finish_step()
+    runtime.finish_parameter_version()
     if args.balanced_route and runtime.statistics.get("remote_experts_max", 0):
         raise AssertionError("balanced home routing must exercise the no-migration path")
     args.output.mkdir(exist_ok=True, parents=True)

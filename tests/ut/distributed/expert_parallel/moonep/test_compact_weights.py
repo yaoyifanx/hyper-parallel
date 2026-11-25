@@ -13,17 +13,21 @@
 # limitations under the License.
 # ============================================================================
 """Maximum-capacity weight storage for actually borrowed logical slots."""
-from collections import Counter
-from types import SimpleNamespace
 import unittest
 import weakref
+from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutor, MoonEPRuntime, configure_moonep
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor
-from hyper_parallel.distributed.expert_parallel.moonep.fused.pool import ReplicaPool
+import hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_parameter_resources as collective_weights
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_weight_pool import ReplicaPool
+from hyper_parallel.distributed.expert_parallel.moonep.context_execution_service import (
+    MoonEPExecutionService,
+    configure_moonep,
+)
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import MoonEPExecutor, SparseMoonEPExecutor
 
 
 class TestMaximumWeightStorage(unittest.TestCase):
@@ -31,25 +35,31 @@ class TestMaximumWeightStorage(unittest.TestCase):
 
     def test_original_route_defers_home_layout_until_plan_exists(self):
         """The early layout callback precedes publication of the execution plan."""
-        runtime = MoonEPRuntime.__new__(MoonEPRuntime)
+        runtime = MoonEPExecutionService.__new__(MoonEPExecutionService)
+        runtime.resources = collective_weights.CollectiveExpertParameterResources.__new__(
+            collective_weights.CollectiveExpertParameterResources
+        )
         runtime.executions = {}
-        runtime._acquire_home_slot = Mock(side_effect=AssertionError("plan not published"))
+        runtime.resources.acquire_home_layout_slot = Mock(side_effect=AssertionError("plan not published"))
         weights = (torch.empty(2, 3, 4).transpose(1, 2), torch.empty(2, 4, 3).transpose(1, 2))
-        runtime.prepare_home_layout(SimpleNamespace(read_weights=lambda: weights), "key")
-        runtime._acquire_home_slot.assert_not_called()
+        runtime.resources.prepare_home_layout(runtime, SimpleNamespace(read_weights=lambda: weights), "key")
+        runtime.resources.acquire_home_layout_slot.assert_not_called()
 
     def test_home_layout_aliases_final_table(self):
         """A transposed home parameter needs one final-table copy, no second home scratch."""
-        runtime = MoonEPRuntime.__new__(MoonEPRuntime)
+        runtime = MoonEPExecutionService.__new__(MoonEPExecutionService)
+        runtime.resources = collective_weights.CollectiveExpertParameterResources.__new__(
+            collective_weights.CollectiveExpertParameterResources
+        )
         runtime.executions = {"key": (None, SimpleNamespace(group_counts=(1, 2, 3)))}
         runtime.executors = [SimpleNamespace(weight_group=None)]
-        runtime.home_layout_slots, runtime.slots = {}, []
-        runtime.capacity = 16
-        runtime.stream = runtime.home_layout_stream = None
+        runtime.resources.home_layout_slots, runtime.resources.slots = {}, []
+        runtime.resources.capacity = 16
+        runtime.resources.stream = runtime.resources.home_layout_stream = None
         runtime.statistics = Counter()
         weights = (torch.randn(2, 3, 4).transpose(1, 2), torch.randn(2, 4, 3).transpose(1, 2))
-        runtime.prepare_home_layout(SimpleNamespace(read_weights=lambda: weights), "key")
-        slot = runtime.slots[0]
+        runtime.resources.prepare_home_layout(runtime, SimpleNamespace(read_weights=lambda: weights), "key")
+        slot = runtime.resources.slots[0]
         self.assertEqual(slot.gate_up.shape[0], 16)
         for final, home, source in zip((slot.gate_up, slot.down), (slot.home_gate_up, slot.home_down), weights):
             self.assertEqual(final.untyped_storage().data_ptr(), home.untyped_storage().data_ptr())
@@ -71,17 +81,20 @@ class TestMaximumWeightStorage(unittest.TestCase):
         pool.restore_slots()
         self.assertEqual(pool.reserved_bytes, expected)
 
-
     def test_legacy_environment_does_not_change_policy(self):
         """Old launch shells cannot override maximum capacity on first use."""
-        self.enterContext(patch("hyper_parallel.distributed.expert_parallel.moonep.fused.executor.dist.get_rank",
-                                return_value=0))
+        self.enterContext(
+            patch(
+                "hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter.dist.get_rank", return_value=0
+            )
+        )
         for constructor in (MoonEPExecutor, SparseMoonEPExecutor):
             for value in ("0", "1", "invalid"):
                 with self.subTest(backend=constructor.__name__, value=value):
                     owner = torch.nn.Module()
                     owner._moonep_executor = constructor(
-                        owner, Mock(), ep_group=None, ep_size=1, num_experts=4, top_k=2)
+                        owner, Mock(), ep_group=None, ep_size=1, num_experts=4, top_k=2
+                    )
                     with patch.dict("os.environ", {"HP_MOONEP_COMPACT_WEIGHTS": value}):
                         configured = configure_moonep(owner)
                         pool = ReplicaPool(torch.device("cpu"), torch.bfloat16)
@@ -90,7 +103,6 @@ class TestMaximumWeightStorage(unittest.TestCase):
                     self.assertEqual(pool.reserved_bytes, 0)
                     pool.ensure_storage(pool.slots[0], 1)
                     self.assertEqual(pool.slots[0].matrices["gate"].shape[0], 8)
-
 
     def test_small_then_large_demand_reuses_the_same_maximum_storage(self):
         """A later replica increase cannot introduce an additional allocation or cast."""

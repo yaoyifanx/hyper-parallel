@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fused.ownership import validate_parameter_ownership
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.parameter_ownership import (
+    validate_parameter_ownership,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -37,11 +39,16 @@ def _owner(*values: torch.Tensor) -> torch.nn.Module:
 def _manage(owner: torch.nn.Module, *, shards: tuple | None = None, sharded: bool = True) -> SimpleNamespace:
     parameters = tuple(owner.parameters())
     shards = parameters if shards is None else shards
-    managed = [SimpleNamespace(sharded_param=shard, unsharded_param=current)
-               for shard, current in zip(shards, parameters)]
-    scheduler = SimpleNamespace(modules=[owner], cell=owner,
-                                hsdp_state=SimpleNamespace(hsdp_params=managed, is_shard=sharded,
-                                                           unshard=Mock(side_effect=AssertionError("AG invoked"))))
+    managed = [
+        SimpleNamespace(sharded_param=shard, unsharded_param=current) for shard, current in zip(shards, parameters)
+    ]
+    scheduler = SimpleNamespace(
+        modules=[owner],
+        cell=owner,
+        hsdp_state=SimpleNamespace(
+            hsdp_params=managed, is_shard=sharded, unshard=Mock(side_effect=AssertionError("AG invoked"))
+        ),
+    )
     owner.hsdp_scheduler = scheduler
     return scheduler
 
@@ -72,7 +79,6 @@ class TestOwnership(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tied parameter"):
             validate_parameter_ownership([_owner(parameter), _owner(parameter)])
 
-
     def test_different_parameters_overlapping_storage(self) -> None:
         """Object identity does not hide partial, exact, or contained byte aliases."""
         base = torch.arange(32, dtype=torch.float32)
@@ -80,7 +86,6 @@ class TestOwnership(unittest.TestCase):
             with self.subTest(start=start, stop=stop):
                 with self.assertRaisesRegex(ValueError, "overlapping parameter storage"):
                     validate_parameter_ownership([_owner(base[:8]), _owner(base[start:stop])])
-
 
     def test_dtype_reinterpretation_uses_byte_ranges(self) -> None:
         """Different element sizes do not conceal an overlapping backing range."""
@@ -94,7 +99,6 @@ class TestOwnership(unittest.TestCase):
         owner.weight0.untyped_storage().resize_(0)
         with self.assertRaisesRegex(ValueError, "invalid or undersized"):
             validate_parameter_ownership([owner])
-
 
     def test_current_unsharded_views_use_stable_shards(self) -> None:
         """Already restored units are checked without reading or restoring full weights."""

@@ -14,31 +14,40 @@
 # ============================================================================
 """MoonEP规划、显式GMM反向和真实非重入重算的CPU回归。"""
 
-from contextlib import contextmanager
 import itertools
-from types import SimpleNamespace
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils.checkpoint import DefaultDeviceType
 
+import hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_execution_plan as collective_plan
+import hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_parameter_resources as moon_backends_collective_expert_parameter_resources
+import hyper_parallel.distributed.expert_parallel.moonep.backends.collective.stage_operations as moon_backends_collective_stage_operations
+import hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay as moon_checkpoint_replay
+import hyper_parallel.distributed.expert_parallel.moonep.context_execution_service as moon_context_execution_service
+import hyper_parallel.distributed.expert_parallel.moonep.routing.expert_placement as moon_routing_expert_placement
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
-from hyper_parallel.distributed.expert_parallel.moonep import (
-    MoonEPExecutor, configure_moonep, wrap_moonep_checkpoint,
+from hyper_parallel.distributed.expert_parallel.moonep import MoonEPExecutor, configure_moonep, wrap_moonep_checkpoint
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_execution_plan import (
+    compile_collective_execution_plan,
 )
-from hyper_parallel.distributed.expert_parallel.moonep.checkpoint import checkpoint_route_ids
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPGradientExtension
-from hyper_parallel.distributed.expert_parallel.moonep.device_planning import (
-    candidate_metrics, expand_segments, select_device_allocation,
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import (
+    compute_grouped_expert_outputs,
+    compute_grouped_expert_weight_gradients,
+    expert_backward_values,
+    expert_forward_values,
 )
-from hyper_parallel.distributed.expert_parallel.moonep.numerics import (
-    expert_backward_values, expert_forward_values, grouped_values, grouped_weight_grad,
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import checkpoint_route_ids
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp_parameter_hooks import MoonEPGradientExtension
+from hyper_parallel.distributed.expert_parallel.moonep.routing.device_planning_tables import (
+    candidate_metrics,
+    expand_segments,
+    select_device_allocation,
 )
-from hyper_parallel.distributed.expert_parallel.moonep import checkpoint as moonep_checkpoint, planning
-from hyper_parallel.distributed.expert_parallel.moonep import runtime as moonep_runtime
-from hyper_parallel.distributed.expert_parallel.moonep.planning import compile_plan
 from tests.common.mark_utils import arg_mark
 from tests.common.moonep.planning import cpu_plan_metrics
 
@@ -52,7 +61,12 @@ class _Experts(torch.nn.Module):
         self.gate_up = torch.nn.Parameter(torch.randn(2, 8, 16) * 0.1)
         self.down = torch.nn.Parameter(torch.randn(2, 8, 8) * 0.1)
         self._moonep_executor = MoonEPExecutor(
-            self, lambda: (self.gate_up, self.down), ep_group=None, ep_size=1, num_experts=2, top_k=2,
+            self,
+            lambda: (self.gate_up, self.down),
+            ep_group=None,
+            ep_size=1,
+            num_experts=2,
+            top_k=2,
         )
 
     def forward(self, x, ids, scores):
@@ -83,16 +97,18 @@ class TestMoonEPLifecycle(unittest.TestCase):
     def test_replay_context_does_not_read_weights_before_module_hooks(self):
         """Replay restores private resources while module hooks retain parameter ownership."""
         identity, key = object(), object()
-        lifecycle = SimpleNamespace(prepare=mock.Mock(side_effect=AssertionError("early weight read")),
-                                    prepare_backward_resources=mock.Mock(),
-                                    statistics={"recomputations": 0})
+        lifecycle = SimpleNamespace(
+            prepare=mock.Mock(side_effect=AssertionError("early weight read")),
+            prepare_backward_resources=mock.Mock(),
+            statistics={"recomputations": 0},
+        )
         executor = SimpleNamespace(runtime=lifecycle)
-        tape = moonep_checkpoint._Tape(execution=(executor, key), identity=identity)
+        tape = moon_checkpoint_replay._Tape(execution=(executor, key), identity=identity)
         phase = SimpleNamespace(is_recomputing=True, invocation_id=identity)
-        with mock.patch.object(moonep_checkpoint, "get_recompute_state", return_value=phase):
-            with moonep_checkpoint._phase(torch.nn.Module(), tape, True):
+        with mock.patch.object(moon_checkpoint_replay, "get_recompute_state", return_value=phase):
+            with moon_checkpoint_replay._phase(torch.nn.Module(), tape, True):
                 lifecycle.prepare_backward_resources.assert_called_once_with(key)
-                self.assertIs(moonep_checkpoint.bind_execution(executor, mock.Mock()), key)
+                self.assertIs(moon_checkpoint_replay.bind_execution(executor, mock.Mock()), key)
         lifecycle.prepare.assert_not_called()
         self.assertEqual(lifecycle.statistics["recomputations"], 1)
 
@@ -101,103 +117,116 @@ class TestMoonEPLifecycle(unittest.TestCase):
         identity, key = object(), object()
         state = SimpleNamespace(is_recomputing=False, invocation_id=identity)
         executor = SimpleNamespace(runtime=SimpleNamespace(statistics={"recomputations": 0}))
-        block, tape = torch.nn.Module(), moonep_checkpoint._Tape()
+        block, tape = torch.nn.Module(), moon_checkpoint_replay._Tape()
         factory = mock.Mock(return_value=key)
-        previous = moonep_checkpoint._SCOPE.get()
-        with mock.patch.object(moonep_checkpoint, "get_recompute_state", return_value=state):
-            with moonep_checkpoint._phase(block, tape, False):
-                self.assertIs(moonep_checkpoint.bind_execution(executor, factory), key)
+        previous = moon_checkpoint_replay._SCOPE.get()
+        with mock.patch.object(moon_checkpoint_replay, "get_recompute_state", return_value=state):
+            with moon_checkpoint_replay._phase(block, tape, False):
+                self.assertIs(moon_checkpoint_replay.bind_execution(executor, factory), key)
                 with self.assertRaisesRegex(ValueError, "仅执行一次"):
-                    moonep_checkpoint.bind_execution(executor, factory)
+                    moon_checkpoint_replay.bind_execution(executor, factory)
             factory.assert_called_once_with()
             state.is_recomputing = True
-            with moonep_checkpoint._phase(block, tape, True):
-                self.assertIs(moonep_checkpoint.bind_execution(executor, factory), key)
+            with moon_checkpoint_replay._phase(block, tape, True):
+                self.assertIs(moon_checkpoint_replay.bind_execution(executor, factory), key)
                 with self.assertRaisesRegex(RuntimeError, "不存在"):
-                    moonep_checkpoint.bind_execution(executor, factory)
+                    moon_checkpoint_replay.bind_execution(executor, factory)
             factory.assert_called_once_with()
             with self.assertRaisesRegex(RuntimeError, "没有执行"):
-                with moonep_checkpoint._phase(block, tape, True):
+                with moon_checkpoint_replay._phase(block, tape, True):
                     pass
-            with moonep_checkpoint._phase(block, tape, True):
+            with moon_checkpoint_replay._phase(block, tape, True):
                 with self.assertRaisesRegex(RuntimeError, "顺序发生变化"):
-                    moonep_checkpoint.bind_execution(object(), factory)
+                    moon_checkpoint_replay.bind_execution(object(), factory)
                 with self.assertRaisesRegex(RuntimeError, "不存在"):
-                    moonep_checkpoint.bind_execution(executor, factory)
+                    moon_checkpoint_replay.bind_execution(executor, factory)
             state.invocation_id = object()
             with self.assertRaisesRegex(RuntimeError, "原始单专家"):
-                with moonep_checkpoint._phase(block, tape, True):
+                with moon_checkpoint_replay._phase(block, tape, True):
                     pass
             state.is_recomputing = False
-            empty = moonep_checkpoint._Tape()
-            with moonep_checkpoint._phase(block, empty, False):
+            empty = moon_checkpoint_replay._Tape()
+            with moon_checkpoint_replay._phase(block, empty, False):
                 pass
             self.assertIsNone(empty.execution)
             state.is_recomputing = True
             with self.assertRaisesRegex(RuntimeError, "原始单专家"):
-                with moonep_checkpoint._phase(block, empty, True):
+                with moon_checkpoint_replay._phase(block, empty, True):
                     pass
-        self.assertIs(moonep_checkpoint._SCOPE.get(), previous)
+        self.assertIs(moon_checkpoint_replay._SCOPE.get(), previous)
 
     def test_nested_checkpoint_scope_restores_after_normal_and_error_exit(self) -> None:
         """Inner tapes own one call and always restore the outer ContextVar token."""
-        previous = moonep_checkpoint._SCOPE.get()
+        previous = moon_checkpoint_replay._SCOPE.get()
         for fail in (False, True):
             with self.subTest(inner_error=fail):
                 parent_id, child_id = object(), object()
                 state = SimpleNamespace(is_recomputing=False, invocation_id=parent_id)
-                outer, inner = moonep_checkpoint._Tape(), moonep_checkpoint._Tape()
-                with mock.patch.object(moonep_checkpoint, "get_recompute_state", return_value=state):
-                    with moonep_checkpoint._phase(torch.nn.Module(), outer, False):
+                outer, inner = moon_checkpoint_replay._Tape(), moon_checkpoint_replay._Tape()
+                with mock.patch.object(moon_checkpoint_replay, "get_recompute_state", return_value=state):
+                    with moon_checkpoint_replay._phase(torch.nn.Module(), outer, False):
                         state.invocation_id = child_id
                         try:
-                            with moonep_checkpoint._phase(torch.nn.Module(), inner, False):
-                                moonep_checkpoint.bind_execution(object(), object)
+                            with moon_checkpoint_replay._phase(torch.nn.Module(), inner, False):
+                                moon_checkpoint_replay.bind_execution(object(), object)
                                 if fail:
                                     raise ValueError("nested checkpoint error")
                         except ValueError as error:
                             self.assertTrue(fail)
                             self.assertEqual(str(error), "nested checkpoint error")
-                        self.assertIs(moonep_checkpoint._SCOPE.get().tape, outer)
+                        self.assertIs(moon_checkpoint_replay._SCOPE.get().tape, outer)
                         state.invocation_id = parent_id
-                        moonep_checkpoint.bind_execution(object(), object)
+                        moon_checkpoint_replay.bind_execution(object(), object)
                 self.assertIsNotNone(inner.execution)
                 self.assertIsNotNone(outer.execution)
-                self.assertIs(moonep_checkpoint._SCOPE.get(), previous)
-
+                self.assertIs(moon_checkpoint_replay._SCOPE.get(), previous)
 
     def test_native_backward_prefetch_submits_ep_extension_after_ag(self):
         """保留原生 AG 并按顺序接 EP；例如 B7 的预取先提交 B6 AG 再执行扩展。"""
         order = []
-        targets = [SimpleNamespace(hsdp_state=SimpleNamespace(
-            module_name=f'expert{index}',
-            prefetch=lambda index=index: order.append(('efs_ag', index)),
-            complete_prefetch=lambda index=index: order.append(('complete', index)))) for index in range(2)]
+        targets = [
+            SimpleNamespace(
+                hsdp_state=SimpleNamespace(
+                    module_name=f'expert{index}',
+                    prefetch=lambda index=index: order.append(('efs_ag', index)),
+                    complete_prefetch=lambda index=index: order.append(('complete', index)),
+                )
+            )
+            for index in range(2)
+        ]
         scheduler = object.__new__(HSDPSchedulerV2)
-        scheduler.hsdp_state = SimpleNamespace(module_name='current',
-                                              unshard=lambda: order.append(('restore_current',)))
+        scheduler.hsdp_state = SimpleNamespace(
+            module_name='current', unshard=lambda: order.append(('restore_current',))
+        )
         scheduler.reshard_after_forward = False
         scheduler.backward_prefetch_cells = [SimpleNamespace(hsdp_scheduler=target) for target in targets]
         scheduler._hsdp_backward_pre_hook(None, None)
-        self.assertEqual(order, [('restore_current',), ('efs_ag', 0), ('efs_ag', 1),
-                                 ('complete', 0), ('complete', 1)])
-
+        self.assertEqual(order, [('restore_current',), ('efs_ag', 0), ('efs_ag', 1), ('complete', 0), ('complete', 1)])
 
     def test_gradient_extension_waits_only_before_fsdp_reduce(self):
         """先发起 BF16 副本回传，参数累积后再等待；例如转置 gate 的第 1 行回 home。"""
         gate_param = torch.nn.Parameter(torch.zeros(2, 4, 2, dtype=torch.bfloat16))
         down_param = torch.nn.Parameter(torch.zeros(2, 2, 2, dtype=torch.bfloat16))
         executor = SimpleNamespace(
-            read_weights=lambda: (gate_param.transpose(1, 2), down_param), gradient_group=object(),
+            read_weights=lambda: (gate_param.transpose(1, 2), down_param),
+            gradient_group=object(),
         )
         runtime = configure_moonep(_Experts())
         extension = MoonEPGradientExtension(executor, runtime)
-        scheduler = SimpleNamespace(hsdp_state=SimpleNamespace(hsdp_params=[
-            SimpleNamespace(unsharded_param=gate_param), SimpleNamespace(unsharded_param=down_param),
-        ]))
+        scheduler = SimpleNamespace(
+            hsdp_state=SimpleNamespace(
+                hsdp_params=[
+                    SimpleNamespace(unsharded_param=gate_param),
+                    SimpleNamespace(unsharded_param=down_param),
+                ]
+            )
+        )
         plan = SimpleNamespace(
-            home_count=2, weight_send=[1], weight_recv=[1],
-            send_ids=torch.tensor([1]), any_migration=True,
+            home_count=2,
+            weight_send=[1],
+            weight_recv=[1],
+            send_ids=torch.tensor([1]),
+            any_migration=True,
         )
         gate_grad = torch.arange(24, dtype=torch.bfloat16).reshape(3, 2, 4)
         down_grad = torch.arange(12, dtype=torch.bfloat16).reshape(3, 2, 2)
@@ -207,11 +236,17 @@ class TestMoonEPLifecycle(unittest.TestCase):
             output.copy_(source)
             return SimpleNamespace(wait=lambda: waits.append(True))
 
-        with mock.patch.object(moonep_runtime.dist, 'all_to_all_single', side_effect=exchange):
-            local_gate, local_down = extension.start(gate_grad, down_grad, plan)
+        executor.owner = SimpleNamespace(hsdp_scheduler=scheduler)
+        with mock.patch.object(
+            moon_backends_collective_expert_parameter_resources.dist, 'all_to_all_single', side_effect=exchange
+        ):
+            local_gate, local_down, packet = moon_backends_collective_expert_parameter_resources.launch_home_gradients(
+                gate_grad, down_grad, plan, executor.gradient_group, None
+            )
+            extension.publish((local_gate, local_down), packet)
             self.assertEqual(waits, [])
-            gate_param.grad = local_gate.transpose(1, 2).contiguous()
-            down_param.grad = local_down.clone()
+            self.assertIsNone(gate_param.grad)
+            self.assertIsNone(down_param.grad)
             extension.complete(scheduler.hsdp_state)
         self.assertEqual(len(waits), 1)
         self.assertEqual(extension.pending, [])
@@ -224,7 +259,7 @@ class TestMoonEPLifecycle(unittest.TestCase):
         expert = _Experts()
         runtime = configure_moonep(expert)
         weight, compute, ready = mock.Mock(), mock.Mock(), object()
-        runtime.stream = weight
+        runtime.resources.stream = weight
         events = []
         new_empty = torch.Tensor.new_empty
 
@@ -245,20 +280,20 @@ class TestMoonEPLifecycle(unittest.TestCase):
 
         compute.wait_event.side_effect = lambda event: events.append(("wait_ready", event))
         npu = SimpleNamespace(stream=_stream_context, current_stream=lambda: compute, Event=mock.Mock)
-        with mock.patch.object(torch, "npu", npu, create=True),\
-                mock.patch.object(torch.Tensor, "new_empty", _allocate):
-            slot = runtime._new_slot(expert.gate_up, expert.down)
+        with mock.patch.object(torch, "npu", npu, create=True), mock.patch.object(torch.Tensor, "new_empty", _allocate):
+            slot = runtime.resources.allocate_weight_table_slot(expert.gate_up, expert.down)
         slot.gate_up.fill_(3)
         slot.down.fill_(5)
         key = object()
-        lease = SimpleNamespace(slot=slot, gate_up=slot.gate_up[:1], down=slot.down[:1], ready=ready,
-                                 consumed=False)
+        lease = SimpleNamespace(slot=slot, gate_up=slot.gate_up[:1], down=slot.down[:1], ready=ready, consumed=False)
         runtime.weight_leases[key] = lease
-        with mock.patch.object(torch, "npu", npu, create=True),\
-                mock.patch.object(runtime, "prepare", side_effect=AssertionError("consumer launched preparation")),\
-                mock.patch.object(torch.Tensor, "record_stream", _record):
-            gate_up, down = moonep_runtime.MoonEPRuntime.consume(runtime, key)
-            runtime.release(key)
+        with mock.patch.object(torch, "npu", npu, create=True), mock.patch.object(
+            runtime, "prepare_expert_weights", side_effect=AssertionError("consumer launched preparation")
+        ), mock.patch.object(torch.Tensor, "record_stream", _record):
+            gate_up, down = moon_context_execution_service.MoonEPExecutionService.acquire_expert_weight_views(
+                runtime, key
+            )
+            runtime.release_expert_weight_lease(key)
         self.assertEqual(events, ["allocate_on_w", "leave_w", ("wait_ready", ready), "protect_c", "protect_c"])
         self.assertEqual(runtime.weight_leases, {})
         slot.compute_read_done.record.assert_called_once_with(compute)
@@ -270,26 +305,26 @@ class TestMoonEPLifecycle(unittest.TestCase):
         expert = _Experts()
         runtime = configure_moonep(expert)
         template = torch.empty(1, dtype=torch.bfloat16)
-        first = runtime._borrow_weight_workspace("send", template, 4, 8)
+        first = runtime.resources.borrow_weight_exchange_workspace(runtime, "send", template, 4, 8)
         first.fill_(3)
-        self.assertEqual(runtime.weight_workspace["send"].numel(), 4)
-        second = runtime._borrow_weight_workspace("send", template, 3, 8)
+        self.assertEqual(runtime.resources.weight_workspace["send"].numel(), 4)
+        second = runtime.resources.borrow_weight_exchange_workspace(runtime, "send", template, 3, 8)
         self.assertEqual(first.data_ptr(), second.data_ptr())
         torch.testing.assert_close(second, torch.full((3,), 3, dtype=torch.bfloat16))
-        grown = runtime._borrow_weight_workspace("send", template, 7, 8)
+        grown = runtime.resources.borrow_weight_exchange_workspace(runtime, "send", template, 7, 8)
         self.assertNotEqual(grown.data_ptr(), first.data_ptr())
-        self.assertEqual(runtime.weight_workspace["send"].numel(), 8)
+        self.assertEqual(runtime.resources.weight_workspace["send"].numel(), 8)
         torch.testing.assert_close(first, torch.full((4,), 3, dtype=torch.bfloat16))
-        oversized = runtime._borrow_weight_workspace("send", template, 9, 8)
+        oversized = runtime.resources.borrow_weight_exchange_workspace(runtime, "send", template, 9, 8)
         self.assertNotEqual(oversized.data_ptr(), grown.data_ptr())
-        self.assertEqual(runtime.weight_workspace["send"].numel(), 8)
-        empty = runtime._borrow_weight_workspace("send", template, 0, 8)
+        self.assertEqual(runtime.resources.weight_workspace["send"].numel(), 8)
+        empty = runtime.resources.borrow_weight_exchange_workspace(runtime, "send", template, 0, 8)
         self.assertEqual(empty.numel(), 0)
-        received = runtime._borrow_weight_workspace("recv", template, 2, 8)
-        self.assertEqual(runtime.weight_workspace["recv"].numel(), 2)
+        received = runtime.resources.borrow_weight_exchange_workspace(runtime, "recv", template, 2, 8)
+        self.assertEqual(runtime.resources.weight_workspace["recv"].numel(), 2)
         self.assertNotEqual(received.untyped_storage().data_ptr(), grown.untyped_storage().data_ptr())
-        runtime.finish_step()
-        self.assertEqual(runtime.weight_workspace, {})
+        runtime.finish_parameter_version()
+        self.assertEqual(runtime.resources.weight_workspace, {})
 
     def test_oversized_weight_send_uses_the_ep_stream(self):
         """Oversized sends share EP allocation ordering and retain the collective wait."""
@@ -298,13 +333,19 @@ class TestMoonEPLifecycle(unittest.TestCase):
         down = expert.down.transpose(1, 2)
         expert._moonep_executor.read_weights = lambda: (gate_up, down)
         runtime = configure_moonep(expert)
-        key = moonep_runtime.ExecutionKey(0, 0, runtime.version)
-        plan = SimpleNamespace(any_migration=True, home_count=2, weight_send=[3], weight_recv=[1],
-                               send_ids=torch.tensor([0, 1, 0]), group_counts=[1, 1, 1])
+        key = moon_context_execution_service.ExecutionKey(0, 0, runtime.version)
+        plan = SimpleNamespace(
+            any_migration=True,
+            home_count=2,
+            weight_send=[3],
+            weight_recv=[1],
+            send_ids=torch.tensor([0, 1, 0]),
+            group_counts=[1, 1, 1],
+        )
         runtime.executions[key] = expert._moonep_executor, plan
-        runtime.prepare_home_layout(expert._moonep_executor, key)
+        runtime.resources.prepare_home_layout(runtime, expert._moonep_executor, key)
         compute, ep = object(), mock.Mock()
-        runtime.stream = ep
+        runtime.resources.stream = ep
         active, events, recorded = [compute], [], []
         original_empty = torch.Tensor.new_empty
 
@@ -328,13 +369,16 @@ class TestMoonEPLifecycle(unittest.TestCase):
             return SimpleNamespace(wait=lambda: events.append("wait"))
 
         npu = SimpleNamespace(stream=stream_context, current_stream=lambda: active[0], Event=mock.Mock)
-        with mock.patch.object(torch, "npu", npu, create=True),\
-                mock.patch.object(torch.Tensor, "new_empty", allocate),\
-                mock.patch.object(torch.Tensor, "record_stream", lambda value, _stream: recorded.append(value)),\
-                mock.patch.object(moonep_runtime.dist, "all_to_all_single", side_effect=exchange):
-            lease = runtime.prepare(key)
+        with mock.patch.object(torch, "npu", npu, create=True), mock.patch.object(
+            torch.Tensor, "new_empty", allocate
+        ), mock.patch.object(
+            torch.Tensor, "record_stream", lambda value, _stream: recorded.append(value)
+        ), mock.patch.object(
+            moon_backends_collective_expert_parameter_resources.dist, "all_to_all_single", side_effect=exchange
+        ):
+            lease = runtime.prepare_expert_weights(key)
         self.assertEqual(events[-2:], ["submit", "wait"])
-        self.assertNotIn("send", runtime.weight_workspace)
+        self.assertNotIn("send", runtime.resources.weight_workspace)
         ep.wait_stream.assert_called_once_with(compute)
         lease.ready.record.assert_called_once_with(ep)
         self.assertFalse(any(value is gate_up or value is down for value in recorded))
@@ -343,7 +387,6 @@ class TestMoonEPLifecycle(unittest.TestCase):
         torch.testing.assert_close(lease.gate_up[:2], gate_up)
         torch.testing.assert_close(lease.gate_up[2], gate_up[0])
         torch.testing.assert_close(lease.down[2], down[0])
-
 
     def test_receive_order_preserves_source_and_row_order(self):
         """分段平移等价于接收标签的稳定排序；例如交错来源和零长段也保持原行次序。"""
@@ -354,8 +397,7 @@ class TestMoonEPLifecycle(unittest.TestCase):
                 if sample == 0:
                     counts.zero_()
                 starts = (counts.reshape(-1).cumsum(0) - counts.reshape(-1)).reshape_as(counts)
-                labels = [expert for row in counts.tolist() for expert, count in enumerate(row)
-                          for _ in range(count)]
+                labels = [expert for row in counts.tolist() for expert, count in enumerate(row) for _ in range(count)]
                 expected = torch.tensor(sorted(range(len(labels)), key=labels.__getitem__), dtype=torch.long)
                 actual = expand_segments(starts.T, counts.T, len(labels))
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -389,7 +431,7 @@ class TestMoonEPLifecycle(unittest.TestCase):
             inputs.grad = None
             loss = model(inputs).square().sum()
             loss.backward()
-            runtime.finish_step()
+            runtime.finish_parameter_version()
             records.append([loss.detach(), inputs.grad.clone(), *[p.grad.clone() for p in model.parameters()]])
         self.assertEqual(runtime.version, 2)
         self.assertEqual(runtime.trace, [])
@@ -397,7 +439,7 @@ class TestMoonEPLifecycle(unittest.TestCase):
         self.assertEqual(runtime.statistics['plans'], 9 if evaluate else 6)
         self.assertEqual(runtime.statistics['recomputations'], 6 if recompute else 0)
         self.assertLessEqual(runtime.statistics['max_live_weight_leases'], 2)
-        self.assertEqual(len(runtime.slots), runtime.statistics['max_live_weight_leases'])
+        self.assertEqual(len(runtime.resources.slots), runtime.statistics['max_live_weight_leases'])
         return records
 
     def test_checkpoint_prefetch_and_eval_train_match(self):
@@ -432,8 +474,17 @@ class TestMoonEPLifecycle(unittest.TestCase):
                 expected = torch.cat(outputs)
                 gradient = torch.randn_like(expected)
                 derivatives = torch.autograd.grad(expected, (x, gate_up, down), gradient)
-                actual, saved = expert_forward_values(x, gate_up, down, boundaries, limit, grouped_values, activation)
-                gradients = expert_backward_values(gradient, saved, gate_up, down, grouped_values, grouped_weight_grad)
+                actual, saved = expert_forward_values(
+                    x, gate_up, down, boundaries, limit, compute_grouped_expert_outputs, activation
+                )
+                gradients = expert_backward_values(
+                    gradient,
+                    saved,
+                    gate_up,
+                    down,
+                    compute_grouped_expert_outputs,
+                    compute_grouped_expert_weight_gradients,
+                )
                 torch.testing.assert_close(actual, expected)
                 for value, reference in zip(gradients, derivatives):
                     torch.testing.assert_close(value, reference, atol=2e-6, rtol=2e-6)
@@ -449,7 +500,7 @@ class TestMoonEPLifecycle(unittest.TestCase):
                 ids = torch.tensor([[1, 0], [0, 1], [1, 0], [1, 0], [0, 1]])
                 scores = torch.rand(5, 2, dtype=dtype, requires_grad=True)
                 saved_storages, computed_storages = [], []
-                original_compute = moonep_runtime.expert_forward_values
+                original_compute = moon_backends_collective_stage_operations.expert_forward_values
 
                 def capture_computed(*args):
                     """Identify storage without retaining it or confusing allocator address reuse."""
@@ -462,8 +513,9 @@ class TestMoonEPLifecycle(unittest.TestCase):
                     saved_storages.append(StorageWeakRef(tensor.untyped_storage()))
                     return tensor
 
-                with mock.patch.object(moonep_runtime, 'expert_forward_values', side_effect=capture_computed),\
-                        torch.autograd.graph.saved_tensors_hooks(capture_saved, lambda value: value):
+                with mock.patch.object(
+                    moon_backends_collective_stage_operations, 'expert_forward_values', side_effect=capture_computed
+                ), torch.autograd.graph.saved_tensors_hooks(capture_saved, lambda value: value):
                     actual = model(x, ids, scores)
                 self.assertEqual(len(computed_storages), 1)
                 self.assertNotIn(computed_storages[0], saved_storages)
@@ -487,10 +539,11 @@ class TestMoonEPLifecycle(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
                 for value, reference in zip(actual_gradients, expected_gradients):
                     torch.testing.assert_close(value, reference, rtol=tolerance, atol=tolerance)
-                runtime.finish_step()
+                runtime.finish_parameter_version()
 
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="dryrun", essential_mark="essential"
+    )
     def test_bfloat16_output_with_float32_router_scores(self):
         """Feature: MoonEP mixed precision routing.
         Description: Run BF16 experts with FP32 router scores on CPU.
@@ -506,25 +559,38 @@ class TestMoonEPLifecycle(unittest.TestCase):
         output = model(hidden, indices, scores)
         self.assertEqual(output.dtype, torch.bfloat16)
         output.float().sum().backward()
-        for name, gradient in (("hidden", hidden.grad), ("scores", scores.grad),
-                               ("gate", model.gate_up.grad), ("down", model.down.grad)):
+        for name, gradient in (
+            ("hidden", hidden.grad),
+            ("scores", scores.grad),
+            ("gate", model.gate_up.grad),
+            ("down", model.down.grad),
+        ):
             self.assertIsNotNone(gradient, name)
             self.assertTrue(torch.isfinite(gradient).all().item(), name)
-        runtime.finish_step()
+        runtime.finish_parameter_version()
 
 
 class TestMoonEPCapacity(unittest.TestCase):
     """验证默认规划合法性、迁移证书与通信元数据守恒。"""
 
-
     def test_planner_uses_bounded_fill_fallback_without_solver(self):
         """四卡容量难例由填满接收卡兜底；例如迁移 12 条而不进入整数规划。"""
         totals = torch.tensor([0, 0, 4, 4, 4, 4, 4, 4])
         counts = totals.repeat(4, 1) // 4
-        _, allocation, used_fallback = planning.select_allocation(counts, 2)
+        _, allocation, used_fallback = moon_routing_expert_placement.select_expert_rank_allocation(counts, 2)
         self.assertTrue(used_fallback)
-        expected = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 0], [4, 0, 0, 0], [2, 2, 0, 0],
-                                 [0, 4, 0, 0], [0, 0, 4, 0], [0, 0, 2, 2], [0, 0, 0, 4]])
+        expected = torch.tensor(
+            [
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+                [4, 0, 0, 0],
+                [2, 2, 0, 0],
+                [0, 4, 0, 0],
+                [0, 0, 4, 0],
+                [0, 0, 2, 2],
+                [0, 0, 0, 4],
+            ]
+        )
         torch.testing.assert_close(allocation, expected, rtol=0, atol=0)
         self.assertEqual(cpu_plan_metrics(allocation.tolist(), totals.tolist(), [2] * 4)[1], 12)
 
@@ -532,8 +598,8 @@ class TestMoonEPCapacity(unittest.TestCase):
         """每条路由只发送一次且权重收发互逆；例如热e0被分到两张卡。"""
         routes = [torch.tensor([0, 0, 0, 0, 1, 2]), torch.tensor([0, 0, 0, 2, 3, 3])]
         counts = torch.stack([torch.bincount(ids, minlength=4) for ids in routes])
-        _, allocation, _ = planning.select_allocation(counts, 2)
-        plans = [compile_plan(counts, allocation, ids, rank) for rank, ids in enumerate(routes)]
+        _, allocation, _ = moon_routing_expert_placement.select_expert_rank_allocation(counts, 2)
+        plans = [compile_collective_execution_plan(counts, allocation, ids, rank) for rank, ids in enumerate(routes)]
         for target, plan in enumerate(plans):
             self.assertEqual(plan.unpermute_indices.dtype, torch.int32)
             restored = plan.dispatch_order.index_select(0, plan.unpermute_indices.long())
@@ -543,17 +609,18 @@ class TestMoonEPCapacity(unittest.TestCase):
                 self.assertEqual(plan.token_recv[source], source_plan.token_send[target])
                 self.assertEqual(plan.weight_recv[source], source_plan.weight_send[target])
                 begin = sum(source_plan.token_send[:target])
-                order = source_plan.dispatch_order[begin:begin + source_plan.token_send[target]]
+                order = source_plan.dispatch_order[begin : begin + source_plan.token_send[target]]
                 labels.extend(routes[source][order].tolist())
             sorted_labels = torch.tensor(labels)[plan.sort_order]
             self.assertEqual(torch.bincount(sorted_labels, minlength=4).tolist(), allocation[:, target].tolist())
             home_count = allocation.shape[0] // len(plans)
             home = list(range(target * home_count, (target + 1) * home_count))
-            active = home + [expert for expert in range(allocation.shape[0])
-                             if expert not in home and allocation[expert, target] > 0]
-            self.assertEqual(sorted_labels.tolist(),
-                             [expert for expert in active for _ in range(int(allocation[expert, target]))])
-
+            active = home + [
+                expert for expert in range(allocation.shape[0]) if expert not in home and allocation[expert, target] > 0
+            ]
+            self.assertEqual(
+                sorted_labels.tolist(), [expert for expert in active for _ in range(int(allocation[expert, target]))]
+            )
 
     def test_tensor_plan_obeys_capacity_and_certificate(self) -> None:
         """Validate the production planner using independent scalar invariants."""
@@ -565,7 +632,7 @@ class TestMoonEPCapacity(unittest.TestCase):
                     counts.zero_()
                 elif sample == 1:
                     counts[:, 1:] = 0
-                returned, allocation, fallback = planning.select_allocation(counts, 2)
+                returned, allocation, fallback = moon_routing_expert_placement.select_expert_rank_allocation(counts, 2)
                 torch.testing.assert_close(returned, counts, rtol=0, atol=0)
                 tensor_allocation, status = select_device_allocation(counts, 2)
                 torch.testing.assert_close(tensor_allocation, allocation, rtol=0, atol=0)
@@ -579,21 +646,30 @@ class TestMoonEPCapacity(unittest.TestCase):
                 if not fallback:
                     self.assertEqual(metrics[5], 1)
         with self.assertRaisesRegex(RuntimeError, "B=0"):
-            planning.select_allocation(torch.tensor([[8, 0], [0, 0]]), 0)
+            moon_routing_expert_placement.select_expert_rank_allocation(torch.tensor([[8, 0], [0, 0]]), 0)
 
     def test_local_sort_precedes_count_wait_and_is_reused(self) -> None:
         """Keep counts unreadable until wait; overlap sorting without changing routing."""
         ids = torch.tensor([3, 0, 3, 1, 2, 0])
         counts = torch.bincount(ids, minlength=4).repeat(2, 1)
-        _, allocation, _ = planning.select_allocation(counts, 2)
-        expected = compile_plan(counts, allocation, ids, 0)
+        _, allocation, _ = moon_routing_expert_placement.select_expert_rank_allocation(counts, 2)
+        expected = compile_collective_execution_plan(counts, allocation, ids, 0)
         executor = object.__new__(MoonEPExecutor)
         executor.experts, executor.ranks, executor.rank = 4, 2, 0
         executor.replica_capacity, executor.group, executor.chunked = 2, object(), None
         executor.token_dedup = False
-        executor.runtime = SimpleNamespace(planning_graphs={}, statistics=dict(
-            plans=0, planner_fallbacks=0, moved_entries=0, peak_copies=0, remote_experts_max=0,
-            max_selection_rows=0, max_received_rows=0))
+        executor.runtime = SimpleNamespace(
+            resources=SimpleNamespace(planning_graphs={}),
+            statistics=dict(
+                plans=0,
+                planner_fallbacks=0,
+                moved_entries=0,
+                peak_copies=0,
+                remote_experts_max=0,
+                max_selection_rows=0,
+                max_received_rows=0,
+            ),
+        )
         stages = []
 
         def gather(output, payload, *, group, async_op):
@@ -609,20 +685,22 @@ class TestMoonEPCapacity(unittest.TestCase):
 
             return SimpleNamespace(wait=wait)
 
-        with mock.patch.object(planning, "prepare_entry_order", wraps=planning.prepare_entry_order) as sort:
+        with mock.patch.object(
+            collective_plan, "prepare_entry_order", wraps=collective_plan.prepare_entry_order
+        ) as sort:
+
             def sort_local(values, experts):
                 stages.append("sort")
                 return sort(values, experts)
 
-            with mock.patch.object(moonep_runtime.dist, "all_gather_into_tensor", side_effect=gather) as submit:
-                with mock.patch.object(moonep_runtime, "prepare_entry_order", side_effect=sort_local):
-                    actual = executor._plan(ids)
+            with mock.patch.object(collective_plan.dist, "all_gather_into_tensor", side_effect=gather) as submit:
+                with mock.patch.object(collective_plan, "prepare_entry_order", side_effect=sort_local):
+                    actual = collective_plan.prepare_collective_execution_plan(executor, executor.runtime, ids)
             submit.assert_called_once()
             sort.assert_called_once()
         self.assertEqual(stages, ["submit", "sort", "wait"])
         for name in ("dispatch_order", "unpermute_indices", "sort_order", "boundaries", "send_ids"):
             torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=0, atol=0)
-
 
     def test_fixed_home_prefix_matches_global_weights_without_output_reallocation(self):
         """独立全局权重对照固定 home 前缀及副本后缀。
@@ -641,17 +719,15 @@ class TestMoonEPCapacity(unittest.TestCase):
                 global_down = torch.randn(experts, 3, 4, generator=generator)
                 for rank in range(ranks):
                     ids = torch.repeat_interleave(torch.arange(experts), counts[rank])
-                    plan = compile_plan(counts, allocation, ids, rank)
+                    plan = compile_collective_execution_plan(counts, allocation, ids, rank)
                     home = torch.arange(rank * 3, (rank + 1) * 3)
                     remote = torch.tensor(
-                        [expert for expert in range(experts)
-                         if expert // 3 != rank and allocation[expert, rank] > 0],
+                        [expert for expert in range(experts) if expert // 3 != rank and allocation[expert, rank] > 0],
                         dtype=torch.long,
                     )
                     active = torch.cat((home, remote))
                     home_gate_up, home_down = global_gate[home], global_down[home]
-                    packed = torch.cat((global_gate[remote].flatten(1),
-                                        global_down[remote].flatten(1)), dim=1)
+                    packed = torch.cat((global_gate[remote].flatten(1), global_down[remote].flatten(1)), dim=1)
                     remote_gate_up = packed[:, :24].reshape(len(remote), 4, 6)
                     remote_down = packed[:, 24:].reshape(len(remote), 3, 4)
                     target_gate_up = torch.empty(experts + 2, 4, 6)
@@ -659,11 +735,11 @@ class TestMoonEPCapacity(unittest.TestCase):
                     pointers = target_gate_up.data_ptr(), target_down.data_ptr()
                     target_gate_up[:3].copy_(home_gate_up)
                     target_down[:3].copy_(home_down)
-                    target_gate_up[3:len(active)].copy_(remote_gate_up)
-                    target_down[3:len(active)].copy_(remote_down)
+                    target_gate_up[3 : len(active)].copy_(remote_gate_up)
+                    target_down[3 : len(active)].copy_(remote_down)
                     self.assertEqual((target_gate_up.data_ptr(), target_down.data_ptr()), pointers)
-                    torch.testing.assert_close(target_gate_up[:len(active)], global_gate[active], rtol=0, atol=0)
-                    torch.testing.assert_close(target_down[:len(active)], global_down[active], rtol=0, atol=0)
+                    torch.testing.assert_close(target_gate_up[: len(active)], global_gate[active], rtol=0, atol=0)
+                    torch.testing.assert_close(target_down[: len(active)], global_down[active], rtol=0, atol=0)
 
 
 class TestMoonEPOptimizations(unittest.TestCase):
@@ -671,51 +747,52 @@ class TestMoonEPOptimizations(unittest.TestCase):
 
     def test_home_layout_reservation_reuses_scratch_and_cancels_failed_plan(self):
         """Retain one scratch lease, refresh the next version and cancel before consumption."""
-        gate_up = torch.arange(256.).reshape(2, 16, 8).transpose(1, 2)
-        down = torch.arange(128.).reshape(2, 8, 8).transpose(1, 2)
+        gate_up = torch.arange(256.0).reshape(2, 16, 8).transpose(1, 2)
+        down = torch.arange(128.0).reshape(2, 8, 8).transpose(1, 2)
         owner = _Experts()
         executor = owner._moonep_executor
         executor.read_weights = lambda: (gate_up, down)
         lifecycle = configure_moonep(owner)
-        key = lifecycle.new_key(executor)
-        lifecycle.prepare_home_layout(executor, key)
-        self.assertEqual(lifecycle.home_layout_slots, {})
-        plan = SimpleNamespace(group_counts=(1, 2, 3), home_count=2,
-                               weight_send=(2, 0), weight_recv=(0, 1))
+        key = lifecycle.create_execution_key(executor)
+        lifecycle.resources.prepare_home_layout(lifecycle, executor, key)
+        self.assertEqual(lifecycle.resources.home_layout_slots, {})
+        plan = SimpleNamespace(group_counts=(1, 2, 3), home_count=2, weight_send=(2, 0), weight_recv=(0, 1))
         lifecycle.executions[key] = executor, plan
-        lifecycle.prepare_home_layout(executor, key)
-        slot = lifecycle.home_layout_slots[key]
+        lifecycle.resources.prepare_home_layout(lifecycle, executor, key)
+        slot = lifecycle.resources.home_layout_slots[key]
         pointers = slot.home_gate_up.data_ptr(), slot.home_down.data_ptr()
-        lifecycle.prepare_home_layout(executor, key)
+        lifecycle.resources.prepare_home_layout(lifecycle, executor, key)
         self.assertEqual(lifecycle.statistics['home_layout_preparations'], 1)
-        with mock.patch.object(lifecycle, '_exchange_weights', return_value=(gate_up[:1], down[:1], [])):
-            lease = lifecycle.prepare(key)
+        with mock.patch.object(
+            lifecycle.resources, 'exchange_replica_weights', return_value=(gate_up[:1], down[:1], [])
+        ):
+            lease = lifecycle.prepare_expert_weights(key)
         self.assertIs(lease.slot, slot)
-        self.assertEqual(lifecycle.home_layout_slots, {})
+        self.assertEqual(lifecycle.resources.home_layout_slots, {})
         self.assertEqual(lifecycle.statistics['home_layout_preparations'], 1)
         torch.testing.assert_close(lease.gate_up[:2], gate_up, rtol=0, atol=0)
-        lifecycle.consume(key)
-        lifecycle.release(key)
-        lifecycle.complete(key)
-        lifecycle.finish_step()
+        lifecycle.acquire_expert_weight_views(key)
+        lifecycle.release_expert_weight_lease(key)
+        lifecycle.complete_expert_execution(key)
+        lifecycle.finish_parameter_version()
         gate_up.add_(3)
         down.add_(4)
-        updated = lifecycle.new_key(executor)
+        updated = lifecycle.create_execution_key(executor)
         lifecycle.executions[updated] = executor, plan
-        lifecycle.prepare_home_layout(executor, updated)
+        lifecycle.resources.prepare_home_layout(lifecycle, executor, updated)
         self.assertEqual((slot.home_gate_up.data_ptr(), slot.home_down.data_ptr()), pointers)
-        self.assertEqual(slot.home_gate_up.untyped_storage().data_ptr(),
-                         slot.gate_up.untyped_storage().data_ptr())
+        self.assertEqual(slot.home_gate_up.untyped_storage().data_ptr(), slot.gate_up.untyped_storage().data_ptr())
         torch.testing.assert_close(slot.home_gate_up, gate_up, rtol=0, atol=0)
         torch.testing.assert_close(slot.home_down, down, rtol=0, atol=0)
-        lifecycle.cancel_home_layout(updated)
-        self.assertEqual(lifecycle.home_layout_slots, {})
+        lifecycle.resources.cancel_home_layout(updated)
+        self.assertEqual(lifecycle.resources.home_layout_slots, {})
         self.assertIsNone(slot.key)
 
     def test_replica_pack_reuses_home_table_without_delaying_receivers(self):
         """Reuse one layout conversion while receivers submit before home copies."""
-        for dtype, sending, transposed in itertools.product((torch.float32, torch.bfloat16),
-                                                           (False, True), (False, True)):
+        for dtype, sending, transposed in itertools.product(
+            (torch.float32, torch.bfloat16), (False, True), (False, True)
+        ):
             with self.subTest(dtype=dtype, sending=sending, transposed=transposed):
                 gate_up = torch.arange(256, dtype=dtype).reshape(2, 16, 8).transpose(1, 2)
                 down = torch.arange(128, dtype=dtype).reshape(2, 8, 8).transpose(1, 2)
@@ -725,34 +802,39 @@ class TestMoonEPOptimizations(unittest.TestCase):
                 executor = owner._moonep_executor
                 executor.read_weights = lambda: (gate_up, down)
                 lifecycle = configure_moonep(owner)
-                lifecycle._ensure_slots(gate_up, down)
-                lifecycle.slots[0].gate_up.fill_(float('nan'))
-                lifecycle.slots[0].down.fill_(float('nan'))
-                plan = SimpleNamespace(group_counts=(1, 2, 3), home_count=2,
-                                       weight_send=(2, 0) if sending else (0, 0), weight_recv=(0, 1))
-                key = lifecycle.new_key(executor)
+                lifecycle.resources.ensure_weight_table_slots(lifecycle, gate_up, down)
+                lifecycle.resources.slots[0].gate_up.fill_(float('nan'))
+                lifecycle.resources.slots[0].down.fill_(float('nan'))
+                plan = SimpleNamespace(
+                    group_counts=(1, 2, 3), home_count=2, weight_send=(2, 0) if sending else (0, 0), weight_recv=(0, 1)
+                )
+                key = lifecycle.create_execution_key(executor)
                 lifecycle.executions[key] = executor, plan
                 remote_gate_up, remote_down = gate_up[:1].clone(), down[:1].clone()
 
-                def exchange(_executor, _plan, source_gate_up, source_down):
+                def exchange(_service, _executor, _plan, source_gate_up, source_down):
                     if sending and transposed:
                         self.assertTrue(source_gate_up.is_contiguous())
                         self.assertTrue(source_down.is_contiguous())
                         rows = torch.tensor([1, 0, 1])
-                        actual = moonep_runtime.pack_expert_rows(source_gate_up, source_down, rows)
+                        actual = moon_backends_collective_expert_parameter_resources.pack_expert_rows(
+                            source_gate_up, source_down, rows
+                        )
                         expected = torch.cat((gate_up[rows].flatten(1), down[rows].flatten(1)), 1)
                         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                     else:
                         self.assertIs(source_gate_up, gate_up)
                         if transposed:
-                            torch.testing.assert_close(lifecycle.slots[0].gate_up[:2], gate_up, rtol=0, atol=0)
+                            torch.testing.assert_close(
+                                lifecycle.resources.slots[0].gate_up[:2], gate_up, rtol=0, atol=0
+                            )
                         else:
-                            self.assertTrue(lifecycle.slots[0].gate_up[:2].isnan().all())
+                            self.assertTrue(lifecycle.resources.slots[0].gate_up[:2].isnan().all())
                     return remote_gate_up, remote_down, []
 
-                with mock.patch.object(lifecycle, '_exchange_weights', side_effect=exchange) as submit:
-                    lease = lifecycle.prepare(key)
-                    self.assertIs(lifecycle.prepare(key), lease)
+                with mock.patch.object(lifecycle.resources, 'exchange_replica_weights', side_effect=exchange) as submit:
+                    lease = lifecycle.prepare_expert_weights(key)
+                    self.assertIs(lifecycle.prepare_expert_weights(key), lease)
                 submit.assert_called_once()
                 torch.testing.assert_close(lease.gate_up, torch.cat((gate_up, remote_gate_up)), rtol=0, atol=0)
                 torch.testing.assert_close(lease.down, torch.cat((down, remote_down)), rtol=0, atol=0)
@@ -763,8 +845,9 @@ class TestMoonEPOptimizations(unittest.TestCase):
         values = totals.tolist()
         home_count = len(values) // ranks
         target_load = [sum(values) // ranks + int(rank < sum(values) % ranks) for rank in range(ranks)]
-        balance = [sum(values[rank * home_count:(rank + 1) * home_count]) - target_load[rank]
-                   for rank in range(ranks)]
+        balance = [
+            sum(values[rank * home_count : (rank + 1) * home_count]) - target_load[rank] for rank in range(ranks)
+        ]
         quotas = [[0] * ranks for _ in range(ranks)]
         for _ in range(ranks - 1):
             home = max(range(ranks), key=lambda rank: balance[rank])
@@ -778,8 +861,9 @@ class TestMoonEPOptimizations(unittest.TestCase):
         for home in range(ranks):
             experts = list(range(home * home_count, (home + 1) * home_count))
             experts.sort(key=lambda expert: -float(torch.tensor(values[expert], dtype=torch.float32)))
-            targets = sorted(range(ranks),
-                             key=lambda rank: -float(torch.tensor(quotas[home][rank], dtype=torch.float32)))
+            targets = sorted(
+                range(ranks), key=lambda rank: -float(torch.tensor(quotas[home][rank], dtype=torch.float32))
+            )
             for target in targets:
                 need = quotas[home][target]
                 for expert in experts:
@@ -791,26 +875,25 @@ class TestMoonEPOptimizations(unittest.TestCase):
                 result[expert][home] += remaining[expert]
         return torch.tensor(result, dtype=torch.int64)
 
-
     def test_shared_executor_guard_resets_between_completed_microbatches(self):
         """仅同时存活的重复调用需回退；例如 no_sync 微批1反向完，微批2仍可异步。"""
         model = _Experts()
         runtime = configure_moonep(model)
         executor = model._moonep_executor
-        first = runtime.new_key(executor)
+        first = runtime.create_execution_key(executor)
         runtime.executions[first] = executor, None
-        second = runtime.new_key(executor)
+        second = runtime.create_execution_key(executor)
         runtime.executions[second] = executor, None
-        self.assertIn(executor.layer, runtime.shared_executors)
-        runtime.complete(second)
-        self.assertIn(executor.layer, runtime.shared_executors)
-        runtime.complete(first)
-        self.assertFalse(runtime.shared_executors)
-        third = runtime.new_key(executor)
+        self.assertIn(executor.layer, runtime.policy.shared_executors)
+        runtime.complete_expert_execution(second)
+        self.assertIn(executor.layer, runtime.policy.shared_executors)
+        runtime.complete_expert_execution(first)
+        self.assertFalse(runtime.policy.shared_executors)
+        third = runtime.create_execution_key(executor)
         runtime.executions[third] = executor, None
-        self.assertNotIn(executor.layer, runtime.shared_executors)
-        runtime.complete(third)
-        runtime.finish_step()
+        self.assertNotIn(executor.layer, runtime.policy.shared_executors)
+        runtime.complete_expert_execution(third)
+        runtime.finish_parameter_version()
 
     def test_pack_preserves_transposes_duplicates_and_empty_rows(self):
         """检查两矩阵打包的完整字节顺序；例如专家2可重复发送，DeepSeek转置也保留布局。"""
@@ -821,8 +904,13 @@ class TestMoonEPOptimizations(unittest.TestCase):
                 gate_up, down = gate_up.transpose(1, 2), down.transpose(1, 2)
             for ids in ([2, 0, 2], [], [1], [3, 2, 1, 0], [2, 0, 2, 0, 3]):
                 rows = torch.tensor(ids, dtype=torch.long)
-                expected = torch.cat((gate_up.index_select(0, rows).reshape(len(ids), 18),
-                                      down.index_select(0, rows).reshape(len(ids), 9)), dim=1)
-                actual = moonep_runtime.pack_expert_rows(gate_up, down, rows)
+                expected = torch.cat(
+                    (
+                        gate_up.index_select(0, rows).reshape(len(ids), 18),
+                        down.index_select(0, rows).reshape(len(ids), 9),
+                    ),
+                    dim=1,
+                )
+                actual = moon_backends_collective_expert_parameter_resources.pack_expert_rows(gate_up, down, rows)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 self.assertTrue(actual.is_contiguous())

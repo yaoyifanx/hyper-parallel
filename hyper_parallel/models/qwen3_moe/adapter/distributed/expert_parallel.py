@@ -31,9 +31,9 @@ import torch
 from hyper_parallel.core.multicore import MegaMoeExperts
 from hyper_parallel.distributed._builder.forward_rewriter import _install_bound_forward
 from hyper_parallel.distributed.expert_parallel.moonep import MoonEPExecutor
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor
-from hyper_parallel.distributed.expert_parallel.moonep.checkpoint import checkpoint_route_ids
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import local_tensor
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import SparseMoonEPExecutor
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import checkpoint_route_ids
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_parameter_resources import local_tensor
 
 from hyper_parallel.distributed.expert_parallel.experts import (
     SHARED_MERGE_MODES,

@@ -13,14 +13,16 @@
 # limitations under the License.
 # ============================================================================
 """Direct FP32 replica output ownership, wire order, and forbidden aliases."""
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fused.transfers import compile_replica_transfer
-from hyper_parallel.distributed.expert_parallel.moonep.fused.weights import TransferDomain
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources import TransferDomain
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_transfer_plan import (
+    compile_replica_transfer,
+)
 
 
 class TestDirectGradientSend(unittest.TestCase):
@@ -46,7 +48,8 @@ class TestDirectGradientSend(unittest.TestCase):
 
     def _targets(self):
         targets, self.prepared_transfer, self.prepared_buffers = self.domain.prepare_accumulation_targets(
-            self.active, 2, self.outputs, self.transfer, staging=self.staging)
+            self.active, 2, self.outputs, self.transfer, staging=self.staging
+        )
         self.prepared_staging = self.prepared_transfer, self.prepared_buffers
         return targets
 
@@ -60,14 +63,22 @@ class TestDirectGradientSend(unittest.TestCase):
                 reference[expert, role] = value
                 if expert // 2 != 0:
                     target.copy_(value)
-        expected = torch.cat([reference[fragment.expert, fragment.role == "down"].flatten()
-                              for fragment in self.local.sent])
+        expected = torch.cat(
+            [reference[fragment.expert, fragment.role == "down"].flatten() for fragment in self.local.sent]
+        )
         torch.testing.assert_close(self.staging[0], expected, rtol=0, atol=0)
         for value, initial in zip(self.outputs, (17.0, 29.0)):
             torch.testing.assert_close(value, torch.full_like(value, initial), rtol=0, atol=0)
         packet = self.domain.prepare_accumulated_payload(
-            self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-            staging=self.staging, prepared_staging=self.prepared_staging)
+            self.active,
+            2,
+            targets,
+            self.transfer,
+            object(),
+            outputs=self.outputs,
+            staging=self.staging,
+            prepared_staging=self.prepared_staging,
+        )
         self.assertTrue(packet.accumulated)
         self.assertIs(packet.buffers[0], self.staging[0])
 
@@ -80,39 +91,74 @@ class TestDirectGradientSend(unittest.TestCase):
         prepared = self.prepared_transfer, self.prepared_buffers
         with patch.object(self.domain, "_prepare_transfer", side_effect=AssertionError("duplicate parse")):
             packet = self.domain.prepare_accumulated_payload(
-                self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-                staging=self.staging, prepared_staging=prepared)
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=prepared,
+            )
         self.assertIs(packet.transfer, self.local)
         wrong = [list(role) for role in targets]
         wrong[0][0] = wrong[0][0].clone()
         with self.assertRaisesRegex(ValueError, "exact owner or peer-ordered send slice"):
             self.domain.prepare_accumulated_payload(
-                self.active, 2, wrong, self.transfer, object(), outputs=self.outputs,
-                staging=self.staging, prepared_staging=prepared)
+                self.active,
+                2,
+                wrong,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=prepared,
+            )
         with self.assertRaisesRegex(ValueError, "this phase"):
             self.domain.prepare_accumulated_payload(
-                self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-                staging=self.staging, prepared_staging=(None, self.staging))
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=(None, self.staging),
+            )
 
     def test_nearby_send_slice_is_rejected(self):
         """Same storage and shape do not authorize writing another fragment's bytes."""
         targets = [list(role) for role in self._targets()]
         original = targets[0][0]
-        targets[0][0] = self.staging[0][1:1 + original.numel()].view_as(original)
+        targets[0][0] = self.staging[0][1 : 1 + original.numel()].view_as(original)
         with self.assertRaisesRegex(ValueError, "exact owner or peer-ordered send slice"):
             self.domain.prepare_accumulated_payload(
-                self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-                staging=self.staging, prepared_staging=self.prepared_staging)
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=self.prepared_staging,
+            )
 
     def test_receive_storage_cannot_be_a_remote_output(self):
         """Receive storage may be written by HCCL while native producers run."""
         targets = [list(role) for role in self._targets()]
         original = targets[0][0]
-        targets[0][0] = self.staging[1][:original.numel()].view_as(original)
+        targets[0][0] = self.staging[1][: original.numel()].view_as(original)
         with self.assertRaisesRegex(ValueError, "exact owner or peer-ordered send slice"):
             self.domain.prepare_accumulated_payload(
-                self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-                staging=self.staging, prepared_staging=self.prepared_staging)
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=self.prepared_staging,
+            )
 
     def test_owner_storage_cannot_overlap_staging(self):
         """Sending real accumulated g would include earlier microstep contributions."""
@@ -126,19 +172,34 @@ class TestDirectGradientSend(unittest.TestCase):
         replaced = tuple(value.clone() for value in self.staging)
         with self.assertRaisesRegex(ValueError, "this phase"):
             self.domain.prepare_accumulated_payload(
-                self.active, 2, targets, self.transfer, object(), outputs=self.outputs,
-                staging=replaced, prepared_staging=self.prepared_staging)
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=replaced,
+                prepared_staging=self.prepared_staging,
+            )
 
     def test_no_migration_maps_only_home_views(self):
         """No replica contribution requires no send storage or speculative dW."""
         buffers = (torch.empty(0), torch.empty(0))
         targets, _transfer, _buffers = self.domain.prepare_accumulation_targets(
-            (1, 0), 2, self.outputs, None, staging=buffers)
+            (1, 0), 2, self.outputs, None, staging=buffers
+        )
         for role, output in enumerate(self.outputs):
             self.assertEqual(targets[role][0].data_ptr(), output[1].data_ptr())
             self.assertEqual(targets[role][1].data_ptr(), output[0].data_ptr())
         packet = self.domain.prepare_accumulated_payload(
-            (1, 0), 2, targets, None, object(), outputs=self.outputs,
-            staging=buffers, prepared_staging=(_transfer, _buffers))
+            (1, 0),
+            2,
+            targets,
+            None,
+            object(),
+            outputs=self.outputs,
+            staging=buffers,
+            prepared_staging=(_transfer, _buffers),
+        )
         self.assertTrue(packet.accumulated)
         self.assertIsNone(packet.transfer)

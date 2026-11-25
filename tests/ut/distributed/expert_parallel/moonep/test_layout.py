@@ -14,13 +14,13 @@
 # ============================================================================
 """Stable planning graph schemas independent of dataclass reflection."""
 
-from dataclasses import dataclass
 import unittest
+from dataclasses import dataclass
 
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-from hyper_parallel.distributed.expert_parallel.moonep.layout import RouteGeometry, RoundGeometry
+from hyper_parallel.distributed.expert_parallel.moonep.routing.token_route_geometry import RoundGeometry, RouteGeometry
 
 
 class TestGraphSchema(unittest.TestCase):

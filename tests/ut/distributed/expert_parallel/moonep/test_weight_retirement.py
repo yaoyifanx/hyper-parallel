@@ -16,17 +16,19 @@
 
 from __future__ import annotations
 
+import unittest
+import weakref
 from types import SimpleNamespace
 from typing import Any
-import unittest
 from unittest.mock import Mock, patch
-import weakref
 
 import torch
 
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources as moon_backends_native_expert_parameter_resources
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.native_execution_resources as native_resources
+import hyper_parallel.distributed.expert_parallel.moonep.context_execution_service as service_module
+import hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter as adapters
 from hyper_parallel.core.multicore.modules.routed_experts.arena import PhaseArena
-from hyper_parallel.distributed.expert_parallel.moonep.fused import executor as execution
-from hyper_parallel.distributed.expert_parallel.moonep.fused import weights
 from tests.common.mark_utils import arg_mark
 from tests.ut.distributed.expert_parallel.moonep.test_pool import _Streams
 
@@ -42,19 +44,24 @@ class TestWeightRetirement(unittest.TestCase):
         self.distributed.get_world_size.return_value = 2
         self.enterContext(patch.object(torch, "npu", self.streams, create=True))
         self.records = self.enterContext(patch.object(torch.Tensor, "record_stream"))
-        self.enterContext(patch.object(weights, "dist", self.distributed))
+        self.enterContext(patch.object(moon_backends_native_expert_parameter_resources, "dist", self.distributed))
         self.shapes = ((2, 4), (2, 2))
         self.home = (torch.ones((1, 2, 4), dtype=torch.bfloat16), torch.ones((1, 2, 2), dtype=torch.bfloat16))
 
-    def _domain(self, *, capacity: int = 1) -> weights.TransferDomain:
-        domain = weights.TransferDomain(object(), 0, torch.device("cpu"),
-                                        control_group=object(), stream=self.streams.Stream())
+    def _domain(self, *, capacity: int = 1) -> moon_backends_native_expert_parameter_resources.TransferDomain:
+        domain = moon_backends_native_expert_parameter_resources.TransferDomain(
+            object(), 0, torch.device("cpu"), control_group=object(), stream=self.streams.Stream()
+        )
         domain.admit(1, capacity, self.shapes, (True, False))
         return domain
 
-    def _lease(self, domain: weights.TransferDomain) -> weights.WeightLease:
+    def _lease(
+        self, domain: moon_backends_native_expert_parameter_resources.TransferDomain
+    ) -> moon_backends_native_expert_parameter_resources.WeightLease:
         slot, generation, remote = domain._claim_slot((0, 1))
-        return weights.WeightLease(remote, Mock(), domain._lease_owner, slot, generation)
+        return moon_backends_native_expert_parameter_resources.WeightLease(
+            remote, Mock(), domain._lease_owner, slot, generation
+        )
 
     def test_drop_refs_keeps_old_view_bytes_fences_and_generation(self) -> None:
         """Retiring never invalidates external queued views or drains a stream."""
@@ -151,64 +158,72 @@ class TestWeightRetirement(unittest.TestCase):
         self.assertTrue(domain.parked)
         self.distributed.all_to_all_single.assert_not_called()
 
-
-    def _runtime(self) -> tuple[execution.SparseMoonEPRuntime, tuple]:
-        with patch.object(execution.dist, "get_rank", return_value=0):
-            experts = [execution.SparseMoonEPExecutor(torch.nn.Module(), Mock(return_value=self.home),
-                       ep_group=object(), ep_size=2, num_experts=2, top_k=1) for _ in range(2)]
-        runtime = execution.SparseMoonEPRuntime(experts)
-        runtime.arena = PhaseArena("cpu")
-        runtime.workspace = SimpleNamespace(device=torch.device("cpu"), control_group=object(), metadata={})
-        runtime.weight_domain = self._domain()
+    def _runtime(self) -> tuple[service_module.MoonEPExecutionService, tuple]:
+        with patch.object(adapters.dist, "get_rank", return_value=0):
+            experts = [
+                adapters.SparseMoonEPExecutor(
+                    torch.nn.Module(),
+                    Mock(return_value=self.home),
+                    ep_group=object(),
+                    ep_size=2,
+                    num_experts=2,
+                    top_k=1,
+                )
+                for _ in range(2)
+            ]
+        runtime = service_module.MoonEPExecutionService(experts, execution_backend="native_routed")
+        runtime.resources.arena = PhaseArena("cpu")
+        runtime.resources.workspace = SimpleNamespace(device=torch.device("cpu"), control_group=object(), metadata={})
+        runtime.resources.weight_domain = self._domain()
         route = SimpleNamespace(active_experts=(0,))
         for expert in experts:
             expert.shapes, expert.transposed = self.shapes, (True, False)
-            key = runtime.new_key(expert)
+            key = runtime.create_execution_key(expert)
             runtime.executions[key] = expert, SimpleNamespace(route=route, weight_transfer=None)
         return runtime, tuple(runtime.trace)
 
     def test_final_original_retirement_skips_early_replay_and_no_grad(self) -> None:
         """Only the final original training F parks W; saved tensors are untouched."""
         runtime, keys = self._runtime()
-        runtime.retire_forward_scratch(keys[0], requires_backward=True)
-        self.assertFalse(runtime.weight_domain.parked)
-        with patch.object(execution, "is_replaying", return_value=True):
-            runtime.retire_forward_scratch(keys[-1], requires_backward=True)
-        self.assertFalse(runtime.weight_domain.parked)
+        runtime.resources.retire_forward_scratch(runtime, keys[0], requires_backward=True)
+        self.assertFalse(runtime.resources.weight_domain.parked)
+        with patch.object(native_resources, "is_replaying", return_value=True):
+            runtime.resources.retire_forward_scratch(runtime, keys[-1], requires_backward=True)
+        self.assertFalse(runtime.resources.weight_domain.parked)
         with torch.no_grad():
-            runtime.retire_forward_scratch(keys[-1], requires_backward=False)
-        self.assertFalse(runtime.weight_domain.parked)
-        runtime.retire_forward_scratch(keys[-1], requires_backward=True)
-        self.assertTrue(runtime.weight_domain.parked)
+            runtime.resources.retire_forward_scratch(runtime, keys[-1], requires_backward=False)
+        self.assertFalse(runtime.resources.weight_domain.parked)
+        runtime.resources.retire_forward_scratch(runtime, keys[-1], requires_backward=True)
+        self.assertTrue(runtime.resources.weight_domain.parked)
         self.distributed.all_reduce.assert_not_called()
-
 
     def test_completed_step_reuses_restored_storage_in_next_original_forward(self) -> None:
         """Restoration belongs to one F/B pair, and optimizer version advance is unchanged."""
         runtime, keys = self._runtime()
-        runtime.retire_forward_scratch(keys[-1], requires_backward=True)
-        runtime.backward_active = True
-        runtime.backward_token = tuple(reversed(keys))
-        runtime.weight_domain.materialize = Mock(return_value=SimpleNamespace(remote={}, ready=Mock()))
-        runtime.prepare_backward_resources(keys[-1])
-        runtime.prepare_backward_resources(keys[-1])
-        runtime.weight_domain.materialize.assert_not_called()
+        runtime.resources.retire_forward_scratch(runtime, keys[-1], requires_backward=True)
+        runtime.policy.backward_active = True
+        runtime.policy.backward_token = tuple(reversed(keys))
+        runtime.resources.weight_domain.materialize = Mock(return_value=SimpleNamespace(remote={}, ready=Mock()))
+        runtime.resources.prepare_backward_resources(runtime, keys[-1])
+        runtime.resources.prepare_backward_resources(runtime, keys[-1])
+        runtime.resources.weight_domain.materialize.assert_not_called()
         self.distributed.all_reduce.assert_called_once()
         self.assertEqual(runtime.statistics["weight_storage_restores"], 1)
-        runtime.prepare(keys[-1])
+        runtime.prepare_expert_weights(keys[-1])
         self.distributed.all_reduce.assert_called_once()
         runtime.weight_leases.clear()
         runtime.trace.clear()
         runtime.executions.clear()
-        runtime.backward_active = False
-        runtime.backward_token = None
-        runtime.finish_step()
+        runtime.policy.backward_active = False
+        runtime.policy.backward_token = None
+        runtime.finish_parameter_version()
         self.assertEqual(runtime.version, 1)
-        self.assertFalse(runtime.weight_domain.parked)
+        self.assertFalse(runtime.resources.weight_domain.parked)
         self.distributed.reset_mock()
         expert = runtime.executors[0]
-        key = runtime.new_key(expert)
+        key = runtime.create_execution_key(expert)
         runtime.executions[key] = expert, SimpleNamespace(
-            route=SimpleNamespace(active_experts=(0,)), weight_transfer=None)
-        runtime.prepare(key)
+            route=SimpleNamespace(active_experts=(0,)), weight_transfer=None
+        )
+        runtime.prepare_expert_weights(key)
         self.distributed.all_reduce.assert_not_called()

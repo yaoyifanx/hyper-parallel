@@ -16,25 +16,28 @@
 
 from __future__ import annotations
 
+import unittest
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from threading import RLock
 from types import MethodType, SimpleNamespace
 from typing import Any
-import unittest
 from unittest.mock import Mock, patch
 
 import torch
 
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.stage_operations as native_stages
+import hyper_parallel.distributed.expert_parallel.moonep.execution_flow as flow
+import hyper_parallel.distributed.expert_parallel.moonep.expert_autograd_functions as functions
 from hyper_parallel.core.multicore.modules.routed_experts import readiness, transport
 from hyper_parallel.core.multicore.modules.routed_experts.arena import PhaseArena
 from hyper_parallel.core.multicore.modules.routed_experts.descriptor import RouteDescriptor, RouteEdge
 from hyper_parallel.core.multicore.modules.routed_experts.frame import ExpertState
 from hyper_parallel.core.multicore.modules.routed_experts.workspace import RingSpec, RingWorkspace
-from hyper_parallel.distributed.expert_parallel.moonep.fused import autograd as sparse_autograd
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import ExecutionKey, SparseMoonEPRuntime
-from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import MoonEPLifecycle
+from hyper_parallel.distributed.expert_parallel.moonep.context_execution_service import MoonEPExecutionService
+from hyper_parallel.distributed.expert_parallel.moonep.execution_lifecycle import ExecutionKey, MoonEPExecutionLifecycle
 from tests.common.mark_utils import arg_mark
+from tests.common.moonep.service_fixtures import bind_native_stages
 
 
 class _Stream:
@@ -87,58 +90,104 @@ class TestSparseOverlap(unittest.TestCase):
         self.operations = []
         self.compute_stream = _Stream("C", self.operations)
         self.current = self.compute_stream
-        npu = SimpleNamespace(Event=_Event, current_stream=lambda _device: self.current,
-                              stream=self._stream, device=lambda _device: nullcontext())
+        npu = SimpleNamespace(
+            Event=_Event,
+            current_stream=lambda _device: self.current,
+            stream=self._stream,
+            device=lambda _device: nullcontext(),
+        )
         self.enterContext(patch.object(torch, "npu", npu, create=True))
         self.records = self.enterContext(patch.object(torch.Tensor, "record_stream"))
         self.enterContext(patch.object(transport, "_load_native"))
         self.enterContext(patch.object(transport, "vector_core_count", return_value=48))
         self.enterContext(patch.object(transport, "upload_metadata", side_effect=self._upload))
         self.enterContext(patch.object(readiness, "upload_metadata", side_effect=self._upload))
-        self.enterContext(patch.object(torch.ops.hyper_parallel, "routed_experts_transport", create=True,
-                                       side_effect=self._native_transport))
-        self.enterContext(patch.object(sparse_autograd, "combine", side_effect=self._combine))
-        self.enterContext(patch.object(sparse_autograd, "combine_gradient", side_effect=self._combine_gradient))
-        self.replaying = self.enterContext(patch.object(sparse_autograd, "is_replaying", return_value=False))
+        self.enterContext(
+            patch.object(
+                torch.ops.hyper_parallel, "routed_experts_transport", create=True, side_effect=self._native_transport
+            )
+        )
+        self.enterContext(patch.object(native_stages, "combine", side_effect=self._combine))
+        self.enterContext(patch.object(native_stages, "combine_gradient", side_effect=self._combine_gradient))
+        self.replaying = self.enterContext(patch.object(flow, "is_replaying", return_value=False))
         self.workspace = self._workspace()
         self.route = RouteDescriptor(
-            0, 2, 3, 4, (0, 2), (2, 4),
+            0,
+            2,
+            3,
+            4,
+            (0, 2),
+            (2, 4),
             (RouteEdge(0, 0, 0, 0, 0, 1), RouteEdge(0, 1, 1, 1, 0, 2)),
-            (RouteEdge(0, 0, 0, 0, 0, 1), RouteEdge(1, 0, 0, 0, 1, 1), RouteEdge(1, 0, 2, 1, 2, 2)))
+            (RouteEdge(0, 0, 0, 0, 0, 1), RouteEdge(1, 0, 0, 0, 1, 1), RouteEdge(1, 0, 2, 1, 2, 2)),
+        )
         self.key = ExecutionKey(0, 1, 0)
-        self.home = (torch.empty((2, 16, 32), dtype=torch.bfloat16),
-                     torch.empty((2, 16, 16), dtype=torch.bfloat16))
+        self.home = (torch.empty((2, 16, 32), dtype=torch.bfloat16), torch.empty((2, 16, 16), dtype=torch.bfloat16))
         self.weight_ready = _Event()
         self.weight_ready.record(_Stream("W", self.operations))
-        self.lease = SimpleNamespace(ready=self.weight_ready, remote={
-            (2, "gate"): torch.empty((16, 32), dtype=torch.bfloat16),
-            (2, "down"): torch.empty((16, 16), dtype=torch.bfloat16)})
-        self.expert = SimpleNamespace(top_k=1, home_count=2, rank=0, owner=SimpleNamespace(), token_dedup=False,
-                                      forward_ratio=0.75, backward_ratio=1.0,
-                                      read_weights=Mock(side_effect=self._read_weights))
-        self.compute = SimpleNamespace(prepare_forward=self._prepare_forward, run_forward=self._run_forward,
-                                       prepare_backward=self._prepare_backward, run_backward=self._run_backward,
-                                       forward_pipeline=SimpleNamespace(enabled=False))
-        self.plan = SimpleNamespace(grouped=None, route=self.route, order=torch.arange(3), inverse_order=torch.arange(3),
-                                    compute=self.compute, gradient_transfer=None, gradient_staging_elements=(0, 0))
-        self.runtime = SimpleNamespace(workspace=self.workspace, executions={self.key: (self.expert, self.plan)},
-                                       prepare=Mock(return_value=self.lease), arena=PhaseArena("cpu"),
-                                       statistics=Counter(), poisoned=False, fsdp_layers=set(),
-                                       gradient_domain=SimpleNamespace(
-                                           prepare_gradient_payload=self._prepare_gradient_payload,
-                                           submit_gradient_payload=self._submit_gradient_payload,
-                                           complete_gradients=lambda packet: packet.outputs),
-                                       backward_layers=set(),
-                                       release=Mock(side_effect=lambda _key: self.operations.append(("release",))),
-                                       complete=Mock(), prefetch_after_backward=Mock(), validate_backward=Mock())
+        self.lease = SimpleNamespace(
+            ready=self.weight_ready,
+            remote={
+                (2, "gate"): torch.empty((16, 32), dtype=torch.bfloat16),
+                (2, "down"): torch.empty((16, 16), dtype=torch.bfloat16),
+            },
+        )
+        self.expert = SimpleNamespace(
+            top_k=1,
+            home_count=2,
+            rank=0,
+            owner=SimpleNamespace(),
+            token_dedup=False,
+            forward_ratio=0.75,
+            backward_ratio=1.0,
+            read_weights=Mock(side_effect=self._read_weights),
+        )
+        self.compute = SimpleNamespace(
+            prepare_forward=self._prepare_forward,
+            run_forward=self._run_forward,
+            prepare_backward=self._prepare_backward,
+            run_backward=self._run_backward,
+            forward_pipeline=SimpleNamespace(enabled=False),
+        )
+        self.plan = SimpleNamespace(
+            grouped=None,
+            route=self.route,
+            order=torch.arange(3),
+            inverse_order=torch.arange(3),
+            compute=self.compute,
+            gradient_transfer=None,
+            gradient_staging_elements=(0, 0),
+        )
+        self.runtime = SimpleNamespace(
+            workspace=self.workspace,
+            executions={self.key: (self.expert, self.plan)},
+            prepare_expert_weights=Mock(return_value=self.lease),
+            arena=PhaseArena("cpu"),
+            statistics=Counter(),
+            poisoned=False,
+            fsdp_layers=set(),
+            gradient_domain=SimpleNamespace(
+                prepare_gradient_payload=self._prepare_gradient_payload,
+                submit_gradient_payload=self._submit_gradient_payload,
+                complete_gradients=lambda packet: packet.outputs,
+            ),
+            backward_layers=set(),
+            release_expert_weight_lease=Mock(side_effect=lambda _key: self.operations.append(("release",))),
+            complete_expert_execution=Mock(),
+            prepare_next_weights_after_backward=Mock(),
+            validate_backward=Mock(),
+        )
         self.expert.layer = 0
         self.runtime.weight_leases = {self.key: self.lease}
-        self.runtime.require_weight_lease = MethodType(MoonEPLifecycle.require_weight_lease, self.runtime)
-        self.runtime.consume = MethodType(SparseMoonEPRuntime.consume, self.runtime)
+        self.runtime.require_weight_lease = MethodType(MoonEPExecutionLifecycle.require_weight_lease, self.runtime)
+        self.runtime.acquire_expert_weight_views = MethodType(
+            MoonEPExecutionService.acquire_expert_weight_views, self.runtime
+        )
+        bind_native_stages(self.runtime, self.expert)
         self.hidden = torch.empty((3, 16), dtype=torch.bfloat16)
         self.scores = torch.empty((3, 1), dtype=torch.bfloat16)
         self.prepared = []
-        self.enterContext(patch.object(sparse_autograd, "prepare_exchange", side_effect=self._prepare_exchange))
+        self.enterContext(patch.object(native_stages, "prepare_exchange", side_effect=self._prepare_exchange))
 
     @staticmethod
     def _upload(value, device):
@@ -156,12 +205,23 @@ class TestSparseOverlap(unittest.TestCase):
         workspace = RingWorkspace.__new__(RingWorkspace)
         spec = RingSpec(2, 16, block_rows=2)
         workspace.__dict__.update(
-            spec=spec, rank=0, device=torch.device("cpu"), closed=False, poisoned=False, closing=False,
-            metadata={}, send_sequence=[[0, 0], [0, 0]], receive_sequence=[[0, 0], [0, 0]],
+            spec=spec,
+            rank=0,
+            device=torch.device("cpu"),
+            closed=False,
+            poisoned=False,
+            closing=False,
+            metadata={},
+            send_sequence=[[0, 0], [0, 0]],
+            receive_sequence=[[0, 0], [0, 0]],
             data=torch.empty(spec.data_shape, dtype=torch.bfloat16),
             signals=torch.zeros(spec.signal_shape, dtype=torch.int32),
             headers=torch.empty(spec.header_shape, dtype=torch.int64),
-            transport_stream=_Stream("T", self.operations), last_progress=None, _lock=RLock(), _completion=None)
+            transport_stream=_Stream("T", self.operations),
+            last_progress=None,
+            _lock=RLock(),
+            _completion=None,
+        )
 
         def _preflight(error):
             self.operations.append(("preflight",))
@@ -188,8 +248,11 @@ class TestSparseOverlap(unittest.TestCase):
 
     def _prepare_forward(self, x, _gate, _down, intermediate, *, allocator):
         self.operations.append(("prepare_forward",))
-        return SimpleNamespace(output=allocator("project", tuple(x.shape), x.dtype), ready=self._ready(),
-                               state=ExpertState(x, x.new_empty((x.shape[0], 2 * intermediate))))
+        return SimpleNamespace(
+            output=allocator("project", tuple(x.shape), x.dtype),
+            ready=self._ready(),
+            state=ExpertState(x, x.new_empty((x.shape[0], 2 * intermediate))),
+        )
 
     def _run_forward(self, work, _dependency):
         self.operations.append(("forward",))
@@ -199,9 +262,13 @@ class TestSparseOverlap(unittest.TestCase):
         self.assertTrue(pipeline)
         self.assertEqual(early_experts, (False, True))
         self.operations.append(("prepare_backward",))
-        return SimpleNamespace(output=allocator("project", tuple(state.x.shape), dv.dtype), ready=self._ready(),
-                               gradient_ready=object(), gate_gradient=torch.empty((2, 16, 32)),
-                               down_gradient=torch.empty((2, 16, 16)))
+        return SimpleNamespace(
+            output=allocator("project", tuple(state.x.shape), dv.dtype),
+            ready=self._ready(),
+            gradient_ready=object(),
+            gate_gradient=torch.empty((2, 16, 32)),
+            down_gradient=torch.empty((2, 16, 16)),
+        )
 
     def _run_backward(self, work, publish, _dependency, *, submit_return):
         self.operations.append(("backward",))
@@ -243,10 +310,10 @@ class TestSparseOverlap(unittest.TestCase):
 
     def test_consume_returns_fence_without_wait_and_binds_fresh_views(self):
         """Pending W contents do not prevent safe host pointer/view preparation."""
-        first_gate, first_down, first_ready = self.runtime.consume(self.key)
+        first_gate, first_down, first_ready = self.runtime.acquire_expert_weight_views(self.key)
         previous = self.home
         self.home = tuple(torch.empty_like(value) for value in previous)
-        second_gate, second_down, second_ready = self.runtime.consume(self.key)
+        second_gate, second_down, second_ready = self.runtime.acquire_expert_weight_views(self.key)
 
         self.assertIs(first_ready, self.weight_ready)
         self.assertIs(second_ready, self.weight_ready)
@@ -269,11 +336,13 @@ class TestSparseOverlap(unittest.TestCase):
         context = _Context(self.operations)
         metadata = Mock(side_effect=lambda *_args: self.operations.append(("metadata",)))
         self.compute.forward_pipeline = SimpleNamespace(
-            enabled=True, supports=Mock(return_value=True), prepare_route_metadata=metadata)
+            enabled=True, supports=Mock(return_value=True), prepare_route_metadata=metadata
+        )
         self.expert.token_dedup = True
 
-        result = sparse_autograd.SparseExpertFunction.forward(
-            context, self.hidden, self.scores, *self.home, self.key, self.runtime)
+        result = functions.NativeExpertFunction.forward(
+            context, self.hidden, self.scores, *self.home, self.key, self.runtime
+        )
 
         self._assert_overlap_order("forward")
         metadata.assert_called_once()
@@ -289,7 +358,7 @@ class TestSparseOverlap(unittest.TestCase):
         self.assertIsNotNone(self.prepared[0].dedup_state)
         self.assertEqual(result.shape, self.hidden.shape)
         self.workspace.check_preflight.assert_called_once_with(None)
-        self.runtime.release.assert_called_once_with(self.key)
+        self.runtime.release_expert_weight_lease.assert_called_once_with(self.key)
         self.assertLess(self.operations.index(("combine",)), self.operations.index(("release",)))
 
     def test_native_keepalives_do_not_retain_graphs_and_manual_gradients_reach_inputs(self) -> None:
@@ -310,10 +379,10 @@ class TestSparseOverlap(unittest.TestCase):
         def _backward(_context, _derivative):
             return torch.ones_like(hidden), torch.ones_like(scores), None, None, None, None
 
-        with patch.object(sparse_autograd, "combine", side_effect=_combine),\
-                patch.object(sparse_autograd.SparseExpertFunction, "backward", new=staticmethod(_backward)):
-            result = sparse_autograd.SparseExpertFunction.apply(
-                hidden, scores, *self.home, self.key, self.runtime)
+        with patch.object(native_stages, "combine", side_effect=_combine), patch.object(
+            functions.NativeExpertFunction, "backward", new=staticmethod(_backward)
+        ):
+            result = functions.NativeExpertFunction.apply(hidden, scores, *self.home, self.key, self.runtime)
 
             source = self.prepared[0].source
             for value in (source, retained["scores"], retained["output"]):
@@ -335,28 +404,32 @@ class TestSparseOverlap(unittest.TestCase):
         self.replaying.return_value = True
         context = _Context(self.operations)
 
-        sparse_autograd.SparseExpertFunction.forward(
-            context, self.hidden, self.scores, *self.home, self.key, self.runtime)
+        functions.NativeExpertFunction.forward(context, self.hidden, self.scores, *self.home, self.key, self.runtime)
 
         self._assert_overlap_order("forward")
         self.assertFalse(self.prepared[0].publish_each_block)
         self.assertIsNone(self.prepared[0].ready.task_expected)
         self.expert.read_weights.assert_called_once()
-        self.runtime.release.assert_not_called()
+        self.runtime.release_expert_weight_lease.assert_not_called()
 
     def test_backward_computes_source_derivatives_and_submits_tokens_before_weight_wait(self):
         """dscore/dV remain independent of W, while the first expert GEMM joins it."""
         context = _Context(self.operations)
         context.key, context.runtime = self.key, self.runtime
         context.tokens, context.shapes = 3, tuple(value.shape for value in self.home)
+        context.score_shape, context.score_dtype = self.scores.shape, self.scores.dtype
         group_metadata = torch.empty((self.route.received_rows, 8), dtype=torch.int64)
         context.group_metadata = group_metadata
-        context.saved = (torch.empty((4, 16), dtype=torch.bfloat16),
-                         torch.empty((4, 32), dtype=torch.bfloat16),
-                         torch.empty_like(self.hidden), self.scores, self.plan.order)
+        context.saved = (
+            torch.empty((4, 16), dtype=torch.bfloat16),
+            torch.empty((4, 32), dtype=torch.bfloat16),
+            torch.empty_like(self.hidden),
+            self.scores,
+            self.plan.order,
+        )
         dy = torch.ones((1, 16), dtype=torch.bfloat16).expand(3, 16)
 
-        gradients = sparse_autograd.SparseExpertFunction.backward(context, dy)
+        gradients = functions.NativeExpertFunction.backward(context, dy)
 
         self._assert_overlap_order("backward")
         self.assertLess(self.operations.index(("unpack",)), self.operations.index(("read_weights",)))
@@ -366,5 +439,5 @@ class TestSparseOverlap(unittest.TestCase):
         self.assertTrue(self.prepared[1].reduce)
         self.assertIs(self.prepared[1].group_metadata, group_metadata)
         self.assertEqual(gradients[0].shape, dy.shape)
-        self.runtime.release.assert_called_once_with(self.key)
-        self.runtime.complete.assert_called_once_with(self.key)
+        self.runtime.release_expert_weight_lease.assert_called_once_with(self.key)
+        self.runtime.complete_expert_execution.assert_called_once_with(self.key)

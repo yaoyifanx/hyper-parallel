@@ -1010,7 +1010,7 @@ class BaseTrainer(Stateful, ABC):
         for part in self.model_parts or [self.model]:
             runtime = getattr(part, "_moonep_runtime", None)
             if runtime is not None and id(runtime) not in seen_runtimes:
-                runtime.finish_step()
+                runtime.finish_parameter_version()
                 seen_runtimes.add(id(runtime))
         optimizers = self.optimizer if isinstance(self.optimizer, list) else [self.optimizer]
         for optimizer in optimizers:

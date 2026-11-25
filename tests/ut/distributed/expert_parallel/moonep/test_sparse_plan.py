@@ -14,12 +14,14 @@
 # ============================================================================
 """CPU coverage of sparse MoonEP route conservation and inverse placement."""
 
-from dataclasses import astuple
 import unittest
+from dataclasses import astuple
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fused.plan import compile_local_route
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_execution_plan import (
+    compile_native_rank_route,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -31,22 +33,24 @@ class TestSparsePlan(unittest.TestCase):
         """Splitting e0 preserves source order while packing only active experts."""
         counts = torch.tensor([[4, 3, 0, 0], [1, 0, 0, 0]])
         allocation = torch.tensor([[1, 4], [3, 0], [0, 0], [0, 0]])
-        routes = [compile_local_route(counts, allocation, rank) for rank in range(2)]
+        routes = [compile_native_rank_route(counts, allocation, rank) for rank in range(2)]
         self.assertEqual(routes[0].active_experts, (0, 1))
         self.assertEqual(routes[1].active_experts, (0,))
         self.assertEqual(routes[0].boundaries, (1, 4))
         self.assertEqual(routes[1].boundaries, (4,))
-        self.assertEqual([astuple(edge) for edge in routes[0].outgoing],
-                         [(0, 0, 0, 0, 0, 1), (0, 1, 0, 1, 0, 3), (0, 0, 1, 4, 1, 3)])
+        self.assertEqual(
+            [astuple(edge) for edge in routes[0].outgoing], [(0, 0, 0, 0, 0, 1), (0, 1, 0, 1, 0, 3), (0, 0, 1, 4, 1, 3)]
+        )
         self.assertEqual([astuple(edge) for edge in routes[1].outgoing], [(1, 1, 0, 0, 3, 1)])
-        self.assertEqual([block.rows for edge in routes[0].outgoing if edge.target != 0
-                          for block in edge.blocks(2)], [2, 1])
+        self.assertEqual(
+            [block.rows for edge in routes[0].outgoing if edge.target != 0 for block in edge.blocks(2)], [2, 1]
+        )
 
     def test_empty_routes_have_no_tasks(self):
         """Zero rows create neither artificial slots nor zero-length messages."""
         counts = torch.zeros(2, 4, dtype=torch.int64)
         allocation = torch.zeros(4, 2, dtype=torch.int64)
-        routes = [compile_local_route(counts, allocation, rank) for rank in range(2)]
+        routes = [compile_native_rank_route(counts, allocation, rank) for rank in range(2)]
         for route in routes:
             self.assertEqual(route.active_experts, ())
             self.assertEqual(route.outgoing, ())
@@ -70,7 +74,7 @@ class TestSparsePlan(unittest.TestCase):
                         expected[dst].append(row)
                     for src in range(ranks):
                         source_rows[src].extend(row for row in rows if row[0] == src)
-                routes = [compile_local_route(counts, allocation, rank) for rank in range(ranks)]
+                routes = [compile_native_rank_route(counts, allocation, rank) for rank in range(ranks)]
                 actual = [[None] * route.received_rows for route in routes]
                 seen = [set() for _ in range(ranks)]
                 for route in routes:

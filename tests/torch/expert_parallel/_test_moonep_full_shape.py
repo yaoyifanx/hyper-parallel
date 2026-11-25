@@ -23,7 +23,7 @@ import torch_npu  # pylint: disable=unused-import
 from hyper_parallel.core.multicore.modules.routed_experts import transport
 from hyper_parallel.core.multicore.modules.routed_experts.compute import NativeExpertCompute
 from hyper_parallel.core.multicore.modules.routed_experts.frame import ExpertState
-from hyper_parallel.distributed.expert_parallel.moonep.numerics import grouped_weight_grad_add
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import accumulate_grouped_expert_weight_gradients
 
 
 def run(native_dir: Path) -> dict:
@@ -58,8 +58,8 @@ def run(native_dir: Path) -> dict:
                                          gradient_transposed=(True, True))
         compute.run_backward(work, lambda _role, _value: None, submit_return=lambda: None)
         groups = torch.tensor(boundaries, dtype=torch.int64, device=device)
-        grouped_weight_grad_add(nf_gate, x, work.dz, groups, transposed=True)
-        grouped_weight_grad_add(nf_down, work.activation, dy, groups, transposed=True)
+        accumulate_grouped_expert_weight_gradients(nf_gate, x, work.dz, groups, transposed=True)
+        accumulate_grouped_expert_weight_gradients(nf_down, work.activation, dy, groups, transposed=True)
         torch.npu.synchronize()
         pairs = ((work.dz.cpu().double(), x.cpu().double()),
                  (dy.cpu().double(), work.activation.cpu().double()))

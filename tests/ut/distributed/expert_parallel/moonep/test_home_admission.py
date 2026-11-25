@@ -16,13 +16,16 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fused import executor as execution
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_execution_plan as native_plan
+import hyper_parallel.distributed.expert_parallel.moonep.context_execution_service as service_module
+import hyper_parallel.distributed.expert_parallel.moonep.expert_autograd_functions as functions
+import hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter as adapters
 from tests.common.mark_utils import arg_mark
 
 
@@ -33,27 +36,32 @@ class TestRestoredHomeAdmission(unittest.TestCase):
     def setUp(self) -> None:
         """Bind the already admitted geometry without constructing native state."""
         group = object()
-        self.home = (torch.ones((2, 16, 32), dtype=torch.bfloat16),
-                     torch.ones((2, 16, 16), dtype=torch.bfloat16))
-        with patch.object(execution.dist, "get_rank", return_value=0):
-            self.experts = [execution.SparseMoonEPExecutor(torch.nn.Module(), Mock(return_value=self.home),
-                            ep_group=group, ep_size=2, num_experts=4, top_k=2) for _ in range(2)]
-        self.runtime = execution.SparseMoonEPRuntime(self.experts)
+        self.home = (torch.ones((2, 16, 32), dtype=torch.bfloat16), torch.ones((2, 16, 16), dtype=torch.bfloat16))
+        with patch.object(adapters.dist, "get_rank", return_value=0):
+            self.experts = [
+                adapters.SparseMoonEPExecutor(
+                    torch.nn.Module(), Mock(return_value=self.home), ep_group=group, ep_size=2, num_experts=4, top_k=2
+                )
+                for _ in range(2)
+            ]
+        self.runtime = service_module.MoonEPExecutionService(self.experts, execution_backend="native_routed")
         self.runtime.initialize = Mock()
-        self.runtime.workspace = SimpleNamespace(metadata={})
-        self.runtime.home_geometry = (*(tuple(value.shape) for value in self.home),
-                                      *(value.stride() for value in self.home))
-        self.runtime.home_device = torch.device("cpu")
+        self.runtime.resources.workspace = SimpleNamespace(metadata={})
+        self.runtime.resources.home_geometry = (
+            *(tuple(value.shape) for value in self.home),
+            *(value.stride() for value in self.home),
+        )
+        self.runtime.resources.home_device = torch.device("cpu")
         for expert in self.experts:
             expert.shapes = ((16, 32), (16, 16))
         self.ids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int64)
         self.scores = torch.ones((2, 2), dtype=torch.bfloat16)
         self.hidden = torch.ones((2, 16), dtype=torch.bfloat16)
-        self.gather = self.enterContext(patch.object(execution.dist, "all_gather_into_tensor",
-                                                    side_effect=self._gather))
-        self.enterContext(patch.object(execution, "upload_metadata",
-                                       side_effect=lambda value, device: value.to(device)))
-        self.apply = self.enterContext(patch.object(execution.SparseExpertFunction, "apply"))
+        self.gather = self.enterContext(patch.object(adapters.dist, "all_gather_into_tensor", side_effect=self._gather))
+        self.enterContext(
+            patch.object(native_plan, "upload_metadata", side_effect=lambda value, device: value.to(device))
+        )
+        self.apply = self.enterContext(patch.object(functions.NativeExpertFunction, "apply"))
 
     @staticmethod
     def _gather(output: torch.Tensor, value: torch.Tensor, **_kwargs: object) -> None:
@@ -63,27 +71,30 @@ class TestRestoredHomeAdmission(unittest.TestCase):
         """Shape, physical stride, dtype and malformed pairs fail before any W/T payload."""
         released = self.home[0].clone()
         released.untyped_storage().resize_(0)
-        variants = [(self.home[0][:1], self.home[1]),
-                    (self.home[0], self.home[1].transpose(-1, -2)),
-                    (self.home[0].float(), self.home[1]),
-                    (self.home[0].reshape(-1), self.home[1]), (released, self.home[1]), ()]
+        variants = [
+            (self.home[0][:1], self.home[1]),
+            (self.home[0], self.home[1].transpose(-1, -2)),
+            (self.home[0].float(), self.home[1]),
+            (self.home[0].reshape(-1), self.home[1]),
+            (released, self.home[1]),
+            (),
+        ]
         for home in variants:
             with self.subTest(shapes=tuple(value.shape for value in home)):
                 self.runtime.trace.clear()
                 self.runtime.sequence = 0
-                self.runtime.poisoned = False
-                self.runtime.new_key(self.experts[0])
+                self.runtime.policy.poisoned = False
+                self.runtime.create_execution_key(self.experts[0])
                 self.gather.reset_mock()
                 with self.assertRaisesRegex(RuntimeError, "rank-consistent order"):
                     self.experts[1](self.hidden, self.ids, self.scores, expert_weights=home)
                 self.gather.assert_called_once()
                 self.assertEqual(self.gather.call_args.args[1][-1].item(), 1)
-                self.assertTrue(self.runtime.poisoned)
+                self.assertTrue(self.runtime.policy.poisoned)
                 self.apply.assert_not_called()
-
 
     def test_fresh_storage_with_identical_metadata_is_accepted(self) -> None:
         """Valid FSDP storage rebinding does not require a stale pointer match."""
         fresh = tuple(value.clone() for value in self.home)
         self.assertNotEqual(fresh[0].data_ptr(), self.home[0].data_ptr())
-        self.runtime.validate_home(fresh)
+        self.runtime.resources.validate_home(fresh)

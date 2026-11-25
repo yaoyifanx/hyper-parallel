@@ -37,9 +37,9 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import (
     DeepseekV41MegaMoeExperts, _swiglu_limit,
 )
 from hyper_parallel.distributed.expert_parallel.moonep import MoonEPExecutor
-from hyper_parallel.distributed.expert_parallel.moonep.checkpoint import checkpoint_route_ids
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import local_tensor
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import checkpoint_route_ids
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import SparseMoonEPExecutor
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_parameter_resources import local_tensor
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_swiglu
 
 

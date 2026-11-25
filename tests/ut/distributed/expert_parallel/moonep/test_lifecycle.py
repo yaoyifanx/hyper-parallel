@@ -14,20 +14,20 @@
 # ============================================================================
 """Verify collective submission order across FSDP notification timings on CPU."""
 
+import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-import unittest
 from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPAllGatherExtension
-from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey, MoonEPLifecycle
+from hyper_parallel.distributed.expert_parallel.moonep.execution_lifecycle import ExecutionKey, MoonEPExecutionLifecycle
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp_parameter_hooks import MoonEPAllGatherExtension
 from tests.common.mark_utils import arg_mark
 
 
-class _RecordedLifecycle(MoonEPLifecycle):
+class _RecordedLifecycle(MoonEPExecutionLifecycle):
     """Record materializations without a transport or device event implementation."""
 
     def __init__(self, count: int) -> None:
@@ -37,15 +37,17 @@ class _RecordedLifecycle(MoonEPLifecycle):
             count: Number of expert calls retained in forward order.
         """
         weight = torch.ones(1)
-        executors = [SimpleNamespace(read_weights=lambda: (weight, weight),
-                                     owner=SimpleNamespace(forward=lambda *args: None)) for _ in range(count)]
+        executors = [
+            SimpleNamespace(read_weights=lambda: (weight, weight), owner=SimpleNamespace(forward=lambda *args: None))
+            for _ in range(count)
+        ]
         super().__init__(executors)
         self.fsdp_layers.update(range(count))
-        self.keys = [self.new_key(executor) for executor in executors]
+        self.keys = [self.create_execution_key(executor) for executor in executors]
         self.executions.update({key: (executor, None) for key, executor in zip(self.keys, executors)})
         self.submissions = []
 
-    def prepare(self, key: ExecutionKey, *, ready_events: tuple = ()) -> Any:
+    def prepare_expert_weights(self, key: ExecutionKey, *, ready_events: tuple = ()) -> Any:
         """Record a producer submission and its device dependencies.
 
         Args:
@@ -59,6 +61,10 @@ class _RecordedLifecycle(MoonEPLifecycle):
         self.weight_leases[key] = object()
         return self.weight_leases[key]
 
+    def prepare_forward_execution(self, executor, key, hidden, ids, scores, *, expert_weights=None):
+        """Observe standalone preparation without allocating device resources."""
+        executor.prepare_forward(key, hidden, ids, scores, expert_weights=expert_weights)
+
     def retire_backward(self, key: ExecutionKey) -> None:
         """Model release and completion before an expert exit.
 
@@ -66,8 +72,8 @@ class _RecordedLifecycle(MoonEPLifecycle):
             key: Current reverse-order invocation.
         """
         self.weight_leases.pop(key, None)
-        self.complete(key)
-        self.prefetch_after_backward(key, torch.device("cpu"))
+        self.complete_expert_execution(key)
+        self.prepare_next_weights_after_backward(key, torch.device("cpu"))
 
 
 class TestRestoredWeightOrder(unittest.TestCase):
@@ -188,7 +194,7 @@ class TestRestoredWeightOrder(unittest.TestCase):
         """
         runtime = _RecordedLifecycle(2)
         future, current = runtime.keys
-        runtime.prefetch_key = lambda executor: runtime.keys[executor.layer]
+        runtime.select_prefetch_execution = lambda executor: runtime.keys[executor.layer]
         hook = MoonEPAllGatherExtension(runtime.executors[0], runtime)
         hook.fsdp_post_unshard(None)
         hook.fsdp_post_unshard(None)
@@ -206,7 +212,7 @@ class TestRestoredWeightOrder(unittest.TestCase):
         """
         runtime = _RecordedLifecycle(1)
         with self.assertRaisesRegex(RuntimeError, "completion"):
-            runtime.prefetch_after_backward(runtime.keys[0], torch.device("cpu"))
+            runtime.prepare_next_weights_after_backward(runtime.keys[0], torch.device("cpu"))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_stale_restoration_is_rejected(self) -> None:

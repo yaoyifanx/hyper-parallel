@@ -39,8 +39,8 @@ from hyper_parallel.core.activation_memory.swap import (
 )
 from hyper_parallel.models.adapter_spec import RecomputePolicy
 from hyper_parallel.models.registry import get_model_adapter
-from hyper_parallel.distributed.expert_parallel.moonep.checkpoint import checkpoint_context_factory, wrap_moonep_checkpoint
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import has_moonep
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import checkpoint_context_factory, wrap_moonep_checkpoint
+from hyper_parallel.distributed.expert_parallel.moonep.context_execution_service import has_moonep
 
 logger = logging.getLogger(__name__)
 

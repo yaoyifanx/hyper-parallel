@@ -14,18 +14,22 @@
 # ============================================================================
 """FP32 accumulation acceptance across microsteps and empty experts."""
 import unittest
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPGradientExtension, _GradientDelivery
-from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
-from hyper_parallel.core.fully_shard.hsdp_utils import FSDPSchedulerState
-from hyper_parallel.distributed.expert_parallel.moonep.fused.weights import TransferDomain
-from threading import RLock
-
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.numerics import grouped_weight_grad_add
+from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
+from hyper_parallel.core.fully_shard.hsdp_utils import FSDPSchedulerState
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import (
+    accumulate_grouped_expert_weight_gradients,
+)
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources import TransferDomain
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp_parameter_hooks import (
+    MoonEPGradientExtension,
+    _GradientDelivery,
+)
 
 
 class TestWgradAccumulation(unittest.TestCase):
@@ -42,10 +46,10 @@ class TestWgradAccumulation(unittest.TestCase):
                 x = torch.randn(sum(counts), 4, generator=generator).bfloat16()
                 dy = torch.randn(sum(counts), 5, generator=generator).bfloat16()
                 boundaries = torch.tensor(counts).cumsum(0)
-                grouped_weight_grad_add(target, x, dy, boundaries, transposed=transpose)
+                accumulate_grouped_expert_weight_gradients(target, x, dy, boundaries, transposed=transpose)
                 start = 0
                 for index, count in enumerate(counts):
-                    value = x[start:start + count].double().T @ dy[start:start + count].double()
+                    value = x[start : start + count].double().T @ dy[start : start + count].double()
                     reference[index] += value.T if transpose else value
                     start += count
             torch.testing.assert_close(target.double(), reference, rtol=1e-6, atol=1e-6)
@@ -57,17 +61,25 @@ class TestFSDPAccumulationOwnership(unittest.TestCase):
     def test_repeated_peer_contributions_preserve_fp32_sum(self):
         """Never merge a remote pair in BF16 before updating the owner g."""
         targets = [torch.full((2, 3, 4), 1024.0), torch.full((2, 5, 3), 1024.0)]
-        parameters = [SimpleNamespace(unsharded_accumulated_grad_data=value,
-                                     unsharded_param=torch.nn.Parameter(torch.empty_like(value))) for value in targets]
-        packet = SimpleNamespace(receive_buffer=torch.empty(0),
-                                 plan=SimpleNamespace(send_slots=(1, 1), send_ids=torch.tensor([1, 1])))
-        remote = (torch.full((2, 3, 4), 0.00390625, dtype=torch.bfloat16),
-                  torch.full((2, 3, 5), 0.00390625, dtype=torch.bfloat16))
+        parameters = [
+            SimpleNamespace(
+                unsharded_accumulated_grad_data=value, unsharded_param=torch.nn.Parameter(torch.empty_like(value))
+            )
+            for value in targets
+        ]
+        packet = SimpleNamespace(
+            receive_buffer=torch.empty(0), plan=SimpleNamespace(send_slots=(1, 1), send_ids=torch.tensor([1, 1]))
+        )
+        remote = (
+            torch.full((2, 3, 4), 0.00390625, dtype=torch.bfloat16),
+            torch.full((2, 3, 5), 0.00390625, dtype=torch.bfloat16),
+        )
         runtime = SimpleNamespace(wait_gradient_return=lambda _: remote, statistics={"gradient_waits": 0})
         extension = MoonEPGradientExtension(SimpleNamespace(), runtime)
         extension.pending = [_GradientDelivery(None, packet, None)]
-        with patch.object(extension, "_layouts", return_value=((parameters[0], False), (parameters[1], True))), \
-                patch.object(extension, "uses_accumulated_grad", return_value=True):
+        with patch.object(
+            extension, "_layouts", return_value=((parameters[0], False), (parameters[1], True))
+        ), patch.object(extension, "uses_accumulated_grad", return_value=True):
             extension.complete(SimpleNamespace())
         for target in targets:
             torch.testing.assert_close(target[0], torch.full_like(target[0], 1024.0), rtol=0, atol=0)
@@ -77,8 +89,10 @@ class TestFSDPAccumulationOwnership(unittest.TestCase):
     def test_publish_none_autograd_gradients(self):
         """Publishing a g delivery neither installs hooks nor fabricates .grad."""
         tensors = (torch.nn.Parameter(torch.ones(2)), torch.nn.Parameter(torch.ones(3)))
-        parameters = [SimpleNamespace(unsharded_param=value,
-                                      unsharded_accumulated_grad_data=torch.zeros_like(value)) for value in tensors]
+        parameters = [
+            SimpleNamespace(unsharded_param=value, unsharded_accumulated_grad_data=torch.zeros_like(value))
+            for value in tensors
+        ]
         state = object()
         executor = SimpleNamespace(owner=SimpleNamespace(hsdp_scheduler=SimpleNamespace(hsdp_state=state)))
         extension = MoonEPGradientExtension(executor, SimpleNamespace())
@@ -96,7 +110,9 @@ class TestFSDPAccumulationOwnership(unittest.TestCase):
         executor = SimpleNamespace(gradient_accumulation_fusion=None)
         extension = MoonEPGradientExtension(executor, SimpleNamespace())
         layouts = tuple((parameter, False) for parameter in parameters)
-        with patch.dict("os.environ", {"HP_MOONEP_FUSED_WGRAD": "1"}), patch.object(extension, "_layouts", return_value=layouts):
+        with patch.dict("os.environ", {"HP_MOONEP_FUSED_WGRAD": "1"}), patch.object(
+            extension, "_layouts", return_value=layouts
+        ):
             self.assertFalse(extension.uses_accumulated_grad(SimpleNamespace()))
             for parameter in parameters:
                 parameter.unsharded_param._veomni_fused_wgrad_owner = parameter
@@ -113,8 +129,9 @@ class TestExpertBoundaryReplay(unittest.TestCase):
         """Notify pre-forward then completion while preserving the backward scheduler state."""
         events = []
         extension = SimpleNamespace(fsdp_pre_forward=lambda *_: events.append("inputs"))
-        state = SimpleNamespace(all_gather_extension=extension,
-                                complete_unshard=lambda: events.append("complete"), unshard=Mock())
+        state = SimpleNamespace(
+            all_gather_extension=extension, complete_unshard=lambda: events.append("complete"), unshard=Mock()
+        )
         scheduler = SimpleNamespace(scheduler_state=FSDPSchedulerState.PRE_BACKWARD, hsdp_state=state)
         args, kwargs = (torch.ones(2),), {}
         result = HSDPSchedulerV2._hsdp_forward_pre_hook(scheduler, None, args, kwargs)
@@ -135,8 +152,11 @@ class TestEmptyGradientExchange(unittest.TestCase):
         packet = SimpleNamespace(owner=domain, ready=None, finished=False, transfer=None, producer=Mock())
         event, stream = Mock(), object()
         module = SimpleNamespace(Event=lambda: event, current_stream=lambda _device: stream)
-        with patch("hyper_parallel.distributed.expert_parallel.moonep.fused.weights.torch.npu", module,
-                   create=True):
+        with patch(
+            "hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources.torch.npu",
+            module,
+            create=True,
+        ):
             domain.submit_gradient_payload(packet)
         event.record.assert_called_once_with(stream)
         packet.producer.wait_on_stream.assert_not_called()

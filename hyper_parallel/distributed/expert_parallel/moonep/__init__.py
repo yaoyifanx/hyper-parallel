@@ -12,16 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""MoonEP capacity planning, shared weights, and FSDP-driven replica prefetch.
+"""Context-callable MoonEP execution and source-model integration."""
+from .checkpoint_replay import wrap_moonep_checkpoint
+from .context_execution_service import MoonEPExecutionService, configure_moonep
+from .source_expert_adapter import MoonEPExecutor, SparseMoonEPExecutor
 
-Configure an already wrapped model with ``configure_moonep(model)``. Weight
-slots allocate their maximum admitted capacity when first used; unused logical
-slots retain no physical storage. Reader events protect concurrent prefetch and
-reuse. Gradient accumulation is controlled by each executor's ``gradient_accumulation_fusion`` policy or its
-model adapter's accumulation marker.
-"""
-
-from .checkpoint import wrap_moonep_checkpoint
-from .runtime import MoonEPExecutor, MoonEPRuntime, configure_moonep
-
-__all__ = ["MoonEPExecutor", "MoonEPRuntime", "configure_moonep", "wrap_moonep_checkpoint"]
+__all__ = [
+    "MoonEPExecutionService",
+    "MoonEPExecutor",
+    "SparseMoonEPExecutor",
+    "configure_moonep",
+    "wrap_moonep_checkpoint",
+]

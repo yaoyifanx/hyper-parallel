@@ -14,23 +14,29 @@
 # ============================================================================
 """CPU replica pool ownership checks with mocked NPU streams and collectives."""
 
+import unittest
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
-import unittest
 from unittest.mock import Mock, patch
-import weakref
 
 import torch
 
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources as moon_backends_native_expert_parameter_resources
 from hyper_parallel.core.multicore.modules.routed_experts.arena import PhaseArena
-from hyper_parallel.distributed.expert_parallel.moonep.fused import weights as weights_module
-from hyper_parallel.distributed.expert_parallel.moonep.fused.pool import ReplicaPool, overlaps, prepare_gradient_storage
-from hyper_parallel.distributed.expert_parallel.moonep.fused.transfers import (
-    Fragment, ReplicaTransfer, compile_replica_transfer,
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.expert_parameter_resources import TransferDomain
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_transfer_plan import (
+    Fragment,
+    ReplicaTransfer,
+    compile_replica_transfer,
 )
-from hyper_parallel.distributed.expert_parallel.moonep.fused.weights import TransferDomain
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_weight_pool import (
+    ReplicaPool,
+    overlaps,
+    prepare_gradient_storage,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -89,15 +95,13 @@ class TestReplicaPool(unittest.TestCase):
                     self.assertEqual(weight.reserved_bytes, slots * capacity * 9 * 1024**2)
                     self.assertEqual(gradient.reserved_bytes, 0)
 
-
     def test_incoming_capacity_covers_empty_low_and_large_token_counts(self):
         """Early G writes preserve every dV row still needed by deferred home dW."""
         for rows in (0, 1, 16):
             with self.subTest(rows=rows):
                 arena = PhaseArena("cpu")
                 token = arena.begin()
-                incoming, staging = prepare_gradient_storage(
-                    arena.allocate, (rows, 4), staging_elements=(16, 16))
+                incoming, staging = prepare_gradient_storage(arena.allocate, (rows, 4), staging_elements=(16, 16))
                 incoming.fill_(9)
                 self.assertEqual(incoming.shape, (rows, 4))
                 for value in staging:
@@ -128,16 +132,21 @@ class TestTransferDomainPool(unittest.TestCase):
         self.distributed.get_world_size.return_value = 2
         self.distributed.all_to_all_single.side_effect = self._exchange
         self.work = Mock()
-        patches = (patch.object(torch.Tensor, "record_stream"),
-                   patch.object(weights_module.torch, "npu", self.streams, create=True),
-                   patch.object(weights_module, "dist", self.distributed))
+        patches = (
+            patch.object(torch.Tensor, "record_stream"),
+            patch.object(moon_backends_native_expert_parameter_resources.torch, "npu", self.streams, create=True),
+            patch.object(moon_backends_native_expert_parameter_resources, "dist", self.distributed),
+        )
         started = []
         for patcher in patches:
             started.append(patcher.start())
             self.addCleanup(patcher.stop)
         self.record = started[0]
-        self.native = self.enterContext(patch.object(weights_module, "prepare_ordered_sum",
-                                                    side_effect=self._ordered_sum))
+        self.native = self.enterContext(
+            patch.object(
+                moon_backends_native_expert_parameter_resources, "prepare_ordered_sum", side_effect=self._ordered_sum
+            )
+        )
         self.shapes, self.layouts = ((2, 4), (2, 2)), (False, False)
         self.home = (torch.ones((1, 2, 4), dtype=torch.bfloat16), torch.ones((1, 2, 2), dtype=torch.bfloat16))
         allocation = torch.tensor([[1, 0], [1, 1]], dtype=torch.int64)
@@ -148,8 +157,7 @@ class TestTransferDomainPool(unittest.TestCase):
         return self.work
 
     def _domain(self, dtype=torch.bfloat16, *, admit=True):
-        domain = TransferDomain(object(), 0, torch.device("cpu"), dtype=dtype,
-                                stream=self.streams.Stream())
+        domain = TransferDomain(object(), 0, torch.device("cpu"), dtype=dtype, stream=self.streams.Stream())
         if admit:
             domain.admit(1, 1, self.shapes, self.layouts)
         return domain
@@ -159,20 +167,26 @@ class TestTransferDomainPool(unittest.TestCase):
             self.assertIs(self.streams.current, domain.stream)
             return self.home
 
-        return domain.materialize((0, 1) if remote else (0,), 1, _restore,
-                                  self.transfer if remote else None, self.shapes, self.layouts)
+        return domain.materialize(
+            (0, 1) if remote else (0,), 1, _restore, self.transfer if remote else None, self.shapes, self.layouts
+        )
 
     def test_weight_fragments_use_matching_contiguous_physical_layouts(self):
         """Send physical bytes even for submatrix packets; return the original logical weights."""
         for layouts in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(layouts=layouts):
                 self.layouts = layouts
-                values = (torch.arange(8, dtype=torch.bfloat16).view(1, 2, 4),
-                          torch.arange(16, 20, dtype=torch.bfloat16).view(1, 2, 2))
-                self.home = tuple(value.transpose(-2, -1).contiguous().transpose(-2, -1) if transpose else value
-                                  for value, transpose in zip(values, layouts))
-                self.transfer = compile_replica_transfer(torch.ones(2, 2, dtype=torch.int64),
-                                                     (("gate", 8), ("down", 4)))
+                values = (
+                    torch.arange(8, dtype=torch.bfloat16).view(1, 2, 4),
+                    torch.arange(16, 20, dtype=torch.bfloat16).view(1, 2, 2),
+                )
+                self.home = tuple(
+                    value.transpose(-2, -1).contiguous().transpose(-2, -1) if transpose else value
+                    for value, transpose in zip(values, layouts)
+                )
+                self.transfer = compile_replica_transfer(
+                    torch.ones(2, 2, dtype=torch.int64), (("gate", 8), ("down", 4))
+                )
                 packets = []
 
                 def exchange(output: torch.Tensor, payload: torch.Tensor, *_args: Any, **_kwargs: Any) -> Mock:
@@ -192,8 +206,7 @@ class TestTransferDomainPool(unittest.TestCase):
                     return self.work
 
                 self.distributed.all_to_all_single.side_effect = exchange
-                domain = TransferDomain(object(), 0, torch.device("cpu"),
-                                        stream=self.streams.Stream())
+                domain = TransferDomain(object(), 0, torch.device("cpu"), stream=self.streams.Stream())
                 domain.admit(1, 1, self.shapes, layouts)
                 self.record.reset_mock()
                 lease = self._materialize(domain)
@@ -202,8 +215,9 @@ class TestTransferDomainPool(unittest.TestCase):
                 self.assertEqual(self.record.call_count, 4)
                 for role, expected in zip(("gate", "down"), values):
                     torch.testing.assert_close(lease.remote[1, role], expected[0])
-                physical = [value.transpose(-2, -1) if transpose else value
-                            for value, transpose in zip(self.home, layouts)]
+                physical = [
+                    value.transpose(-2, -1) if transpose else value for value, transpose in zip(self.home, layouts)
+                ]
                 expected_wire = torch.cat((physical[1].flatten(), physical[0].flatten()))
                 torch.testing.assert_close(torch.cat(packets), expected_wire)
                 domain.release_lease(lease)
@@ -214,7 +228,9 @@ class TestTransferDomainPool(unittest.TestCase):
         for slot in domain._pool.slots:
             domain._pool.ensure_storage(slot, 1)
         first = self._materialize(domain)
-        with patch.object(weights_module.torch, "empty", side_effect=AssertionError("hot allocation")):
+        with patch.object(
+            moon_backends_native_expert_parameter_resources.torch, "empty", side_effect=AssertionError("hot allocation")
+        ):
             second = self._materialize(domain)
             self.assertTrue(all(slot.in_use for slot in domain._pool.slots))
             self.assertNotEqual(first.remote[1, "gate"].data_ptr(), second.remote[1, "gate"].data_ptr())
@@ -294,17 +310,18 @@ class TestTransferDomainPool(unittest.TestCase):
             domain._prepare_transfer(unsorted, (0,))
         self.distributed.all_to_all_single.assert_not_called()
 
-
     @staticmethod
     def _ordered_sum(groups, targets, local):
         """Keep source addresses unready until the same ordered FP32 reduction runs."""
+
         def run() -> None:
             """Evaluate the preserved local-first, then peer-ordered FP32 sum."""
             for sources, target, present in zip(groups, targets, local):
                 value = sources[0].clone() if present else torch.zeros_like(target, dtype=torch.float32)
-                for source in sources[int(present):]:
+                for source in sources[int(present) :]:
                     value.add_(source)
                 target.copy_(value)
+
         return SimpleNamespace(run=run)
 
     def test_early_gradient_payload_preserves_dv_until_compute_completion(self):
@@ -312,14 +329,17 @@ class TestTransferDomainPool(unittest.TestCase):
         domain = self._domain(torch.float32)
         gradients = (torch.full((2, 2, 4), 1.25), torch.full((2, 2, 2), 2.5))
         outputs = tuple(torch.full_like(value[:1], -1, dtype=torch.bfloat16) for value in gradients)
-        transfer = compile_replica_transfer(torch.ones((2, 2), dtype=torch.int64),
-                                          (("gate", 8), ("down", 4)), reverse=True)
+        transfer = compile_replica_transfer(
+            torch.ones((2, 2), dtype=torch.int64), (("gate", 8), ("down", 4)), reverse=True
+        )
         incoming, staging = prepare_gradient_storage(
-            lambda _name, shape, dtype: torch.empty(shape, dtype=dtype), (16, 4), staging_elements=(12, 12))
+            lambda _name, shape, dtype: torch.empty(shape, dtype=dtype), (16, 4), staging_elements=(12, 12)
+        )
         incoming.fill_(9)
         producer = Mock()
-        packet = domain.prepare_gradient_payload((0, 1), 1, gradients, transfer, producer,
-                                                 outputs=outputs, staging=staging)
+        packet = domain.prepare_gradient_payload(
+            (0, 1), 1, gradients, transfer, producer, outputs=outputs, staging=staging
+        )
         domain.stream.wait_stream.reset_mock()
         domain.submit_gradient_payload(packet)
         producer.wait_on_stream.assert_called_once_with(domain.stream)
@@ -344,19 +364,23 @@ class TestTransferDomainPool(unittest.TestCase):
 
     def test_gradient_output_cannot_alias_payload_or_domain_storage(self):
         """Different dtypes cannot hide a writable buffer alias before admission."""
-        transfer = compile_replica_transfer(torch.ones((2, 2), dtype=torch.int64),
-                                          (("gate", 8), ("down", 4)), reverse=True)
+        transfer = compile_replica_transfer(
+            torch.ones((2, 2), dtype=torch.int64), (("gate", 8), ("down", 4)), reverse=True
+        )
         for owner in ("gradient", "send", "receive"):
             with self.subTest(owner=owner):
                 domain = self._domain(torch.float32)
                 gradients = (torch.ones((2, 2, 4)), torch.ones((2, 2, 2)))
                 staging = (torch.empty(12), torch.empty(12))
                 storage = gradients[0] if owner == "gradient" else staging[owner == "receive"]
-                outputs = (storage.view(torch.bfloat16).reshape(-1)[:8].view(1, 2, 4),
-                           torch.empty((1, 2, 2), dtype=torch.bfloat16))
+                outputs = (
+                    storage.view(torch.bfloat16).reshape(-1)[:8].view(1, 2, 4),
+                    torch.empty((1, 2, 2), dtype=torch.bfloat16),
+                )
                 with self.assertRaisesRegex(ValueError, "must not alias"):
-                    domain.prepare_gradient_payload((0, 1), 1, gradients, transfer, Mock(),
-                                                    outputs=outputs, staging=staging)
+                    domain.prepare_gradient_payload(
+                        (0, 1), 1, gradients, transfer, Mock(), outputs=outputs, staging=staging
+                    )
         self.distributed.all_to_all_single.assert_not_called()
 
     def test_empty_gradient_frame_does_not_retain_phase_storage(self):

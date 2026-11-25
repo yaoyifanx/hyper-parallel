@@ -28,7 +28,7 @@ from hyper_parallel.core.multicore.modules.routed_experts import transport
 from hyper_parallel.core.multicore.modules.routed_experts.compute import NativeExpertCompute
 from hyper_parallel.core.multicore.modules.routed_experts.frame import ExpertState
 from hyper_parallel.core.fully_shard.hsdp_param import pack_reduce_scatter_input
-from hyper_parallel.distributed.expert_parallel.moonep.numerics import grouped_weight_grad_add
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import accumulate_grouped_expert_weight_gradients
 
 
 def relative_error(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -63,7 +63,7 @@ def run(native_dir: Path) -> dict:
         for counts in ([3, 0, 257], [0, 17, 1], [0, 0, 0]):
             xx = (torch.randn(sum(counts), 64) * 0.1).bfloat16()
             yy = (torch.randn(sum(counts), 32) * 0.1).bfloat16()
-            grouped_weight_grad_add(target, xx.to(device), yy.to(device),
+            accumulate_grouped_expert_weight_gradients(target, xx.to(device), yy.to(device),
                                     torch.tensor(counts, device=device).cumsum(0), transposed=transpose)
             start = 0
             for index, count in enumerate(counts):

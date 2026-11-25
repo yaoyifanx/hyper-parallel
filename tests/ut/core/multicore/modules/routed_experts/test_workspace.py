@@ -21,10 +21,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.core.multicore.modules.routed_experts.workspace import RingSpec, RingWorkspace
+import hyper_parallel.distributed.expert_parallel.moonep.backends.native.stage_operations as native_stages
+import hyper_parallel.distributed.expert_parallel.moonep.expert_autograd_functions as moon_expert_autograd_functions
 from hyper_parallel.core.multicore.modules.routed_experts import compute
-from hyper_parallel.distributed.expert_parallel.moonep.fused import autograd
-from hyper_parallel.distributed.expert_parallel.moonep.fused.pool import prepare_gradient_storage
+from hyper_parallel.core.multicore.modules.routed_experts.workspace import RingSpec, RingWorkspace
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_weight_pool import (
+    prepare_gradient_storage,
+)
 
 
 class TestSharedTokenWorkspace(unittest.TestCase):
@@ -63,7 +66,8 @@ class TestSharedTokenWorkspace(unittest.TestCase):
             return torch.empty(shape, dtype=dtype)
 
         incoming, (send, receive) = prepare_gradient_storage(
-            allocate, (3, 16), staging_elements=(3, 5), incoming=derivative)
+            allocate, (3, 16), staging_elements=(3, 5), incoming=derivative
+        )
         self.assertIs(incoming, derivative)
         self.assertEqual(send.dtype, torch.float32)
         self.assertEqual(receive.data_ptr() % 32, 0)
@@ -76,7 +80,7 @@ class TestSharedTokenWorkspace(unittest.TestCase):
         derivative = parent[:48].view(3, 16)
 
         def allocate(name, shape, dtype):
-            return parent.view(torch.float32)[:shape[0]]
+            return parent.view(torch.float32)[: shape[0]]
 
         with self.assertRaisesRegex(ValueError, "overwrite the shared derivative"):
             prepare_gradient_storage(allocate, (3, 16), staging_elements=(3, 5), incoming=derivative)
@@ -101,31 +105,55 @@ class TestSharedBackwardSource(unittest.TestCase):
                 engine = SimpleNamespace(run_backward=lambda *args, **kwargs: kwargs["submit_return"]())
                 plan = SimpleNamespace(grouped=None, compute=engine, inverse_order=order)
                 runtime = Mock()
-                runtime.backward_layers = set()
+                runtime.policy.backward_layers = set()
                 runtime.fsdp_layers = {0}
                 runtime.executions = {key: (executor, plan)}
-                runtime.consume.return_value = (*weights, object())
-                runtime.gradient_domain.complete_gradients.return_value = weights
+                runtime.acquire_expert_weight_views.return_value = (*weights, object())
+                runtime.resources.gradient_domain.complete_gradients.return_value = weights
                 runtime.statistics = {}
-                runtime.arena.reserved_bytes = 0
-                phase = SimpleNamespace(score_gradient=score_gradient, output_gradient=dy,
-                                        incoming=SimpleNamespace(source=source),
-                                        returned=SimpleNamespace(value=shared_return), compute=object(),
-                                        gradient=SimpleNamespace(accumulated=False), arena_token=object(), result=dy)
-                ctx = SimpleNamespace(runtime=runtime, key=key, shapes=tuple(w.shape for w in weights),
-                                      saved_tensors=(dy, values, values, scores, order),
-                                      group_metadata=None, tokens=2)
+                runtime.controlled_backward = True
+                runtime.stages = {
+                    0: native_stages.NativeStageOperations(executor, runtime.resources, runtime.statistics)
+                }
+                runtime.resources.arena.reserved_bytes = 0
+                phase = SimpleNamespace(
+                    score_gradient=score_gradient,
+                    output_gradient=dy,
+                    incoming=SimpleNamespace(source=source),
+                    returned=SimpleNamespace(value=shared_return),
+                    compute=object(),
+                    gradient=SimpleNamespace(accumulated=False),
+                    arena_token=object(),
+                    result=dy,
+                )
+                ctx = SimpleNamespace(
+                    runtime=runtime,
+                    key=key,
+                    shapes=tuple(w.shape for w in weights),
+                    saved_tensors=(dy, values, values, scores, order),
+                    group_metadata=None,
+                    tokens=2,
+                    score_shape=scores.shape,
+                    score_dtype=scores.dtype,
+                )
                 pending = SimpleNamespace(ready=None, wait=lambda: shared_return)
-                native = SimpleNamespace(routed_experts_combine_backward=Mock(),
-                                         routed_experts_combine_backward_consume=Mock())
-                with patch.object(autograd, "_prepare_backward", return_value=phase), \
-                     patch.object(autograd, "_submit", return_value=pending), \
-                     patch.object(autograd, "combine", return_value=dy), \
-                     patch.object(autograd.torch.npu, "current_stream", return_value=Mock()), \
-                     patch.object(compute, "_load_native"), \
-                     patch.object(compute.torch.ops, "hyper_parallel", native), \
-                     patch.object(autograd, "combine_gradient", wraps=compute.combine_gradient) as combine:
-                    autograd.SparseExpertFunction.backward(ctx, dy)
+                native = SimpleNamespace(
+                    routed_experts_combine_backward=Mock(), routed_experts_combine_backward_consume=Mock()
+                )
+                with patch.object(
+                    native_stages, "prepare_native_backward_phase_resources", return_value=phase
+                ), patch.object(native_stages, "submit_native_token_exchange", return_value=pending), patch.object(
+                    native_stages, "combine", return_value=dy
+                ), patch.object(
+                    native_stages.torch.npu, "current_stream", return_value=Mock()
+                ), patch.object(
+                    compute, "_load_native"
+                ), patch.object(
+                    compute.torch.ops, "hyper_parallel", native
+                ), patch.object(
+                    native_stages, "combine_gradient", wraps=compute.combine_gradient
+                ) as combine:
+                    moon_expert_autograd_functions.NativeExpertFunction.backward(ctx, dy)
                 actual = combine.call_args.kwargs["outputs"][0]
                 self.assertIs(actual, source)
                 self.assertIsNot(actual, shared_return)
@@ -155,26 +183,55 @@ class TestSharedBackwardSource(unittest.TestCase):
         def prepare(derivative, state, gate, down, *, allocator, **kwargs):
             self.assertTrue(kwargs["consume_derivative"])
             da = allocator("project", (3, 16), torch.bfloat16)
-            return SimpleNamespace(output=derivative, da=da, ready=object(), gradient_ready=object(),
-                                   gate_gradient=torch.empty((1, 32, 32)), down_gradient=torch.empty((1, 16, 32)))
+            return SimpleNamespace(
+                output=derivative,
+                da=da,
+                ready=object(),
+                gradient_ready=object(),
+                gate_gradient=torch.empty((1, 32, 32)),
+                down_gradient=torch.empty((1, 16, 32)),
+            )
 
-        runtime = SimpleNamespace(arena=SimpleNamespace(begin=lambda: object(), allocate=allocate, end=Mock()),
-                                  workspace=SimpleNamespace(check_preflight=check),
-                                  gradient_domain=SimpleNamespace(prepare_gradient_payload=Mock()))
-        executor = SimpleNamespace(owner=SimpleNamespace(), token_workspace_rows=0, reuse_derivative=True,
-                                   w2_before_input_grad=True, reuse_saved_values=True,
-                                   home_count=1, rank=0, backward_ratio=0)
-        plan = SimpleNamespace(grouped=None, route=SimpleNamespace(received_rows=3, source_rows=3, active_experts=(0,)),
-                               gradient_staging_elements=(0, 0), gradient_transfer=None,
-                               compute=SimpleNamespace(prepare_backward=prepare))
+        runtime = SimpleNamespace(
+            arena=SimpleNamespace(begin=lambda: object(), allocate=allocate, end=Mock()),
+            workspace=SimpleNamespace(check_preflight=check),
+            gradient_domain=SimpleNamespace(prepare_gradient_payload=Mock()),
+        )
+        executor = SimpleNamespace(
+            owner=SimpleNamespace(),
+            token_workspace_rows=0,
+            reuse_derivative=True,
+            w2_before_input_grad=True,
+            reuse_saved_values=True,
+            home_count=1,
+            rank=0,
+            backward_ratio=0,
+        )
+        plan = SimpleNamespace(
+            grouped=None,
+            route=SimpleNamespace(received_rows=3, source_rows=3, active_experts=(0,)),
+            gradient_staging_elements=(0, 0),
+            gradient_transfer=None,
+            compute=SimpleNamespace(prepare_backward=prepare),
+        )
         x = torch.empty((3, 32), dtype=torch.bfloat16)
         z = torch.empty_like(x)
         values = torch.empty_like(x)
         scores = torch.empty((3, 1), dtype=torch.float32)
-        with patch.object(autograd, "prepare_exchange", side_effect=exchange):
-            phase = autograd._prepare_backward(
-                x, compute.ExpertState(x, z), values, scores, [], [], executor, plan, runtime,
-                ((1, 32, 32), (1, 16, 32)), None)
+        with patch.object(native_stages, "prepare_exchange", side_effect=exchange):
+            phase = native_stages.prepare_native_backward_phase_resources(
+                x,
+                compute.ExpertState(x, z),
+                values,
+                scores,
+                [],
+                [],
+                executor,
+                plan,
+                runtime,
+                ((1, 32, 32), (1, 16, 32)),
+                None,
+            )
         self.assertIs(phase.incoming.value, project)
         self.assertIs(phase.compute.output, project)
         self.assertIs(phase.compute.da, buffers["backward_project"])

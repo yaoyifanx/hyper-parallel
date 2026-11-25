@@ -33,7 +33,7 @@ except ImportError as exc:
 
 from hyper_parallel.components import functional as hp_functional
 from hyper_parallel.distributed.expert_parallel.moonep import configure_moonep
-from hyper_parallel.distributed.expert_parallel.moonep.fused.executor import SparseMoonEPExecutor
+from hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter import SparseMoonEPExecutor
 from hyper_parallel.distributed._builder.rule_resolver import _resolve_local_compute_fn
 from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
     _deepseek_moonep_weights,
@@ -463,7 +463,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
                 ep_mesh = Mock()
                 ep_mesh.get_group.return_value = None
                 ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 1))
-                with patch("hyper_parallel.distributed.expert_parallel.moonep.fused.executor.dist.get_rank",
+                with patch("hyper_parallel.distributed.expert_parallel.moonep.source_expert_adapter.dist.get_rank",
                            return_value=0):
                     compute = deepseek_v41_ep_compute_fn(
                         module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=ep_mesh,

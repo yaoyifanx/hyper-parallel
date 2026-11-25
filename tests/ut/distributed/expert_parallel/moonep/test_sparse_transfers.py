@@ -18,13 +18,20 @@ import unittest
 
 import torch
 
-from tests.common.moonep.reference import (
-    backward_values, combine, combine_gradient, forward_values, grouped_gradient, swiglu,
-)
-from hyper_parallel.distributed.expert_parallel.moonep.fused.transfers import (
-    compile_replica_transfer, compile_replica_transfers, copy_matrix,
+from hyper_parallel.distributed.expert_parallel.moonep.backends.native.replica_transfer_plan import (
+    compile_replica_transfer,
+    compile_replica_transfers,
+    copy_matrix,
 )
 from tests.common.mark_utils import arg_mark
+from tests.common.moonep.reference import (
+    backward_values,
+    combine,
+    combine_gradient,
+    forward_values,
+    grouped_gradient,
+    swiglu,
+)
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
@@ -111,9 +118,12 @@ class TestReferenceMath(unittest.TestCase):
         ready = []
         dx, dg, dd = backward_values(dy, state, gate_up, down, lambda role, value: ready.append(role))
         self.assertEqual(ready, ["down", "gate"])
-        for actual, reference in ((output, expected), (dx, x.grad),
-                                  (dg, torch.stack([weight.grad for weight in gate_up])),
-                                  (dd, torch.stack([weight.grad for weight in down]))):
+        for actual, reference in (
+            (output, expected),
+            (dx, x.grad),
+            (dg, torch.stack([weight.grad for weight in gate_up])),
+            (dd, torch.stack([weight.grad for weight in down])),
+        ):
             torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-5)
 
     def test_combine_derivatives(self):
@@ -139,9 +149,10 @@ class TestReferenceMath(unittest.TestCase):
                 if score_dtype == torch.bfloat16:
                     unrounded_ds = torch.empty_like(scores).flatten()
                     unrounded_ds[order] = (dy[rows].float() * values.detach().float()).sum(-1).to(score_dtype)
-                    self.assertFalse(torch.equal(ds, unrounded_ds.view_as(scores)),
-                                     f"rounded dscore={ds}, unrounded FP32 dot={unrounded_ds.view_as(scores)}")
-
+                    self.assertFalse(
+                        torch.equal(ds, unrounded_ds.view_as(scores)),
+                        f"rounded dscore={ds}, unrounded FP32 dot={unrounded_ds.view_as(scores)}",
+                    )
 
     def test_bfloat16_partials_round_only_after_owner_merge(self):
         """A representable final sum must retain a partial at the BF16 midpoint."""
@@ -156,5 +167,7 @@ class TestReferenceMath(unittest.TestCase):
         torch.testing.assert_close(partials[0], torch.tensor([[1 + 1 / 256]]), rtol=0, atol=0)
         torch.testing.assert_close(merged.double(), x.double().t() @ dy.double(), rtol=0, atol=0)
         torch.testing.assert_close(merged.to(torch.bfloat16), complete.to(torch.bfloat16), rtol=0, atol=0)
-        self.assertFalse(torch.equal(early_rounded, complete.to(torch.bfloat16)),
-                         f"early BF16 merge={early_rounded}, once-rounded result={complete.to(torch.bfloat16)}")
+        self.assertFalse(
+            torch.equal(early_rounded, complete.to(torch.bfloat16)),
+            f"early BF16 merge={early_rounded}, once-rounded result={complete.to(torch.bfloat16)}",
+        )

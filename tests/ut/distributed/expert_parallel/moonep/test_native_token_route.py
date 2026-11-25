@@ -14,14 +14,14 @@
 # ============================================================================
 """Skinny native token route preserves NF reduction semantics and references."""
 
-from dataclasses import fields
 import gc
 import unittest
 import weakref
+from dataclasses import fields
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.token_dedup import NativeTokenRoute, TokenDedup
+from hyper_parallel.distributed.expert_parallel.moonep.routing.token_deduplication import NativeTokenRoute, TokenDedup
 
 
 class TestNativeTokenRoute(unittest.TestCase):
@@ -37,10 +37,18 @@ class TestNativeTokenRoute(unittest.TestCase):
                 object.__setattr__(old, 'width', 3)
                 object.__setattr__(old, 'reduction_scales', torch.ones(4, 2))
                 native = NativeTokenRoute(
-                    forward_tokens=choices, forward_send=(count,), forward_recv=(count,),
-                    backward_tokens=choices, backward_send=(count,), backward_recv=(count,),
-                    source_choices=choices, forward_source_members=owned, backward_source_members=owned,
-                    width=old.width, reduction_scales=old.reduction_scales)
+                    forward_tokens=choices,
+                    forward_send=(count,),
+                    forward_recv=(count,),
+                    backward_tokens=choices,
+                    backward_send=(count,),
+                    backward_recv=(count,),
+                    source_choices=choices,
+                    forward_source_members=owned,
+                    backward_source_members=owned,
+                    width=old.width,
+                    reduction_scales=old.reduction_scales,
+                )
                 values = torch.randn(count, 3).to(dtype)
                 lookup = torch.arange(count) % 4
                 members = torch.empty(4, 2, dtype=torch.int32)

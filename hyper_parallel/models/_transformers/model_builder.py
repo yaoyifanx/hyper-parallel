@@ -73,7 +73,7 @@ from hyper_parallel.models.external_state import (
     get_model_external_state,
 )
 from hyper_parallel.models.replacement import _apply_module_replacement_actions, apply_method_replacements
-from hyper_parallel.distributed.expert_parallel.moonep.runtime import configure_moonep, has_moonep
+from hyper_parallel.distributed.expert_parallel.moonep.context_execution_service import configure_moonep, has_moonep
 
 logger = logging.getLogger(__name__)
 

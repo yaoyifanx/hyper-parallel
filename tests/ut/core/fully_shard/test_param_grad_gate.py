@@ -28,7 +28,7 @@ from hyper_parallel.core.fully_shard.hook_function import PostBackwardFunction
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext, HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp_hooks import MoonEPGradientExtension
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp_parameter_hooks import MoonEPGradientExtension
 from tests.common.mark_utils import arg_mark
 
 

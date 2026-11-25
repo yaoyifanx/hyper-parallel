@@ -228,7 +228,7 @@ class TestMoonEPOptimizerBoundary(unittest.TestCase):
         """未完成反向不能更新参数；例如残留一个预取票据时optimizer.step不会执行。"""
         trainer = object.__new__(base_module.BaseTrainer)
         runtime = MagicMock()
-        runtime.finish_step.side_effect = RuntimeError('unfinished MoonEP')
+        runtime.finish_parameter_version.side_effect = RuntimeError('unfinished MoonEP')
         trainer.model_parts = [SimpleNamespace(_moonep_runtime=runtime)]
         trainer.optimizer = MagicMock()
         with self.assertRaisesRegex(RuntimeError, 'unfinished MoonEP'):
@@ -240,7 +240,7 @@ class TestMoonEPOptimizerBoundary(unittest.TestCase):
         trainer = object.__new__(base_module.BaseTrainer)
         ordering = []
         runtime = MagicMock()
-        runtime.finish_step.side_effect = lambda: ordering.append('finish')
+        runtime.finish_parameter_version.side_effect = lambda: ordering.append('finish')
         trainer.model_parts = [SimpleNamespace(_moonep_runtime=runtime)] * 2
         trainer.optimizer = MagicMock()
         trainer.optimizer.step.side_effect = lambda: ordering.append('optimizer')
@@ -249,4 +249,4 @@ class TestMoonEPOptimizerBoundary(unittest.TestCase):
         trainer.lr_scheduler = None
         trainer.step_optimizers_and_schedulers()
         self.assertEqual(ordering, ['finish', 'optimizer'])
-        runtime.finish_step.assert_called_once()
+        runtime.finish_parameter_version.assert_called_once()

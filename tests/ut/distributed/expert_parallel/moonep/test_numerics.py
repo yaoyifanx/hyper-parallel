@@ -17,7 +17,9 @@ import unittest
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.numerics import grouped_values
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import (
+    compute_grouped_expert_outputs,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -35,11 +37,15 @@ class TestGroupedValues(unittest.TestCase):
                 matrices = weight.transpose(-1, -2) if transpose else weight
                 x = torch.randn(8, matrices.shape[-2], generator=generator).to(torch.bfloat16)
                 expected = torch.cat((x[:3] @ matrices[0], x[3:] @ matrices[2]))
-                torch.testing.assert_close(grouped_values(x, matrices, boundaries), expected, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    compute_grouped_expert_outputs(x, matrices, boundaries), expected, rtol=0, atol=0
+                )
 
     def test_entirely_empty_input(self):
         """Empty batches retain the output width and BF16 dtype."""
         weight = torch.empty(3, 4, 6, dtype=torch.bfloat16)
-        result = grouped_values(torch.empty(0, 4, dtype=torch.bfloat16), weight, torch.zeros(3, dtype=torch.int64))
+        result = compute_grouped_expert_outputs(
+            torch.empty(0, 4, dtype=torch.bfloat16), weight, torch.zeros(3, dtype=torch.int64)
+        )
         self.assertEqual(result.shape, (0, 6))
         self.assertEqual(result.dtype, torch.bfloat16)

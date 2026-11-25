@@ -18,10 +18,14 @@ import unittest
 
 import torch
 
-from hyper_parallel.distributed.expert_parallel.moonep.layout import route_geometry
-from hyper_parallel.distributed.expert_parallel.moonep.planning import (
-    compile_host_plan, compile_plan, prepare_entry_order, select_allocation,
+import hyper_parallel.distributed.expert_parallel.moonep.routing.token_route_geometry as geometry
+from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_execution_plan import (
+    compile_collective_execution_plan,
+    compile_collective_execution_plan_from_host_tables,
+    prepare_entry_order,
 )
+from hyper_parallel.distributed.expert_parallel.moonep.routing.expert_placement import select_expert_rank_allocation
+from hyper_parallel.distributed.expert_parallel.moonep.routing.token_route_geometry import build_token_route_geometry
 from tests.common.mark_utils import arg_mark
 
 
@@ -31,8 +35,12 @@ class TestHostExecutionPlan(unittest.TestCase):
 
     def test_expert_identities_across_variable_sources(self) -> None:
         """Exchange actual source expert labels and verify every destination group."""
-        topologies = ((1, 4, [0]), (2, 8, [23, 37]), (4, 16, [0, 17, 23, 41]),
-                      (16, 128, [index * 7 for index in range(16)]))
+        topologies = (
+            (1, 4, [0]),
+            (2, 8, [23, 37]),
+            (4, 16, [0, 17, 23, 41]),
+            (16, 128, [index * 7 for index in range(16)]),
+        )
         for ranks, experts, rows in topologies:
             with self.subTest(ranks=ranks, experts=experts):
                 self._check_topology(ranks, experts, rows)
@@ -42,21 +50,38 @@ class TestHostExecutionPlan(unittest.TestCase):
         torch.manual_seed(416 + ranks)
         weights = torch.ones(experts)
         weights[0] = experts
-        choices = [torch.multinomial(weights, count, replacement=True)
-                   if count else torch.empty(0, dtype=torch.long) for count in rows]
+        choices = [
+            torch.multinomial(weights, count, replacement=True) if count else torch.empty(0, dtype=torch.long)
+            for count in rows
+        ]
         counts = torch.stack([torch.bincount(ids, minlength=experts) for ids in choices])
-        counts, allocation, fallback = select_allocation(counts, experts // ranks)
+        counts, allocation, fallback = select_expert_rank_allocation(counts, experts // ranks)
         plans, sends = [], []
         for rank, ids in enumerate(choices):
             entry = prepare_entry_order(ids, experts)
-            reference = compile_plan(counts, allocation, ids, rank,
-                                     replica_capacity=experts // ranks, entry_order=entry)
-            plan = compile_host_plan(counts, allocation, ids, rank, replica_capacity=experts // ranks,
-                                     entry_order=entry, planner_fallback=fallback)
+            reference = compile_collective_execution_plan(
+                counts, allocation, ids, rank, replica_capacity=experts // ranks, entry_order=entry
+            )
+            plan = compile_collective_execution_plan_from_host_tables(
+                counts,
+                allocation,
+                ids,
+                rank,
+                replica_capacity=experts // ranks,
+                entry_order=entry,
+                planner_fallback=fallback,
+            )
             for field in ("dispatch_order", "unpermute_indices", "sort_order", "boundaries", "send_ids"):
                 torch.testing.assert_close(getattr(reference, field), getattr(plan, field), rtol=0, atol=0)
-            for field in ("group_counts", "token_send", "token_recv", "weight_send", "weight_recv",
-                          "send_slots", "metrics"):
+            for field in (
+                "group_counts",
+                "token_send",
+                "token_recv",
+                "weight_send",
+                "weight_recv",
+                "send_slots",
+                "metrics",
+            ):
                 self.assertEqual(getattr(reference, field), getattr(plan, field))
             self.assertEqual(plan.planner_fallback, fallback)
             restored = plan.dispatch_order[plan.unpermute_indices.long()]
@@ -66,7 +91,9 @@ class TestHostExecutionPlan(unittest.TestCase):
         for target, plan in enumerate(plans):
             received = torch.cat([sends[source][target] for source in range(ranks)])
             actual = received[plan.sort_order]
-            geometry = route_geometry(counts, allocation, target, min(experts - experts // ranks, experts // ranks))
-            active = geometry.active[:len(plan.group_counts)]
+            geometry = build_token_route_geometry(
+                counts, allocation, target, min(experts - experts // ranks, experts // ranks)
+            )
+            active = geometry.active[: len(plan.group_counts)]
             expected = torch.repeat_interleave(active, torch.tensor(plan.group_counts))
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
